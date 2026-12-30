@@ -51,7 +51,8 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
     if (entry->state && entry->count < count &&
         (!selected || entry->count > selected->count) &&
-        loom_serve_text_chat_media_identity_equal_chat(&entry->media, chat) &&
+        loom_serve_text_chat_media_identity_matches_input(&entry->media, chat,
+                                                          entry->count) &&
         !memcmp(entry->tokens, tokens, entry->count * sizeof(*tokens))) {
       selected = entry;
     }
@@ -228,23 +229,28 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   if (!entry) {
     return iree_ok_status();
   }
+  loom_serve_text_chat_media_identity_t media = {0};
+  bool splits_media = false;
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_media_identity_initialize_prefix(
+      chat, count, cache->host_allocator, &media, &splits_media));
+  if (splits_media) {
+    return iree_ok_status();
+  }
   int32_t* copy = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_clone(
+  iree_status_t status = iree_allocator_clone(
       cache->host_allocator,
       iree_make_const_byte_span(tokens, count * sizeof(*tokens)),
-      (void**)&copy));
-  loom_serve_text_chat_media_identity_t media = {0};
-  iree_status_t status = loom_serve_text_chat_media_identity_initialize(
-      chat, cache->host_allocator, &media);
+      (void**)&copy);
   if (!iree_status_is_ok(status)) {
-    iree_allocator_free(cache->host_allocator, copy);
+    loom_serve_text_chat_media_identity_deinitialize(&media);
     return status;
   }
   if (entry->state) {
     loom_serve_text_prefix_cache_release(cache, entry);
     *out_evicted = true;
   }
-  status = loom_serve_text_row_submit_pin(row, &entry->state, out_frontier);
+  status =
+      loom_serve_text_row_submit_prefix_pin(row, &entry->state, out_frontier);
   if (iree_status_is_ok(status) && entry->state) {
     entry->incarnation = loom_serve_text_prefix_cache_next_serial(cache);
     entry->tokens = copy;

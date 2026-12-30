@@ -471,8 +471,8 @@ static bool loom_serve_text_follow_prefill(
         producer->request.retained_count || count <= first ||
         producer->request.input.offset >= first ||
         !loom_serve_text_prefill_is_runnable(producer) ||
-        !loom_serve_text_chat_media_equal(&producer->request.chat,
-                                          &pending->chat)) {
+        !loom_serve_text_chat_media_equal_prefix(&producer->request.chat,
+                                                 &pending->chat, first)) {
       continue;
     }
     const int32_t* tokens =
@@ -485,6 +485,8 @@ static bool loom_serve_text_follow_prefill(
     pending->prefix.serial = producer->lifetime.serial;
     pending->prefix.matched_count = first;
     if (late > first && late < pending->input.count &&
+        loom_serve_text_chat_media_equal_prefix(&producer->request.chat,
+                                                &pending->chat, late) &&
         !memcmp(tokens + first, pending->input.tokens + first,
                 (late - first) * sizeof(*tokens))) {
       pending->prefix.matched_count = late;

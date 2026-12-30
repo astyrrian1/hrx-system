@@ -899,7 +899,7 @@ TEST_F(NativeTextRegistryTest,
   ASSERT_NO_FATAL_FAILURE(ReadFinal(fresh));
   const auto* expected = loom_serve_text_stream_result(fresh.get());
   ASSERT_EQ(expected->calls->count, 0u);
-  EXPECT_EQ(expected->response.usage.cached_tokens, 0u);
+  EXPECT_LT(expected->response.usage.cached_tokens, position);
   if (FLAG_native_text_model[0]) {
     EXPECT_EQ(String(expected->content), "blue lantern");
     EXPECT_EQ(String(expected->finish_reason), "stop");
@@ -937,7 +937,8 @@ TEST_F(NativeTextRegistryTest,
   IREE_ASSERT_OK(Open(corrected, "unheard", &replaced));
   ASSERT_NE(replaced, nullptr);
   ASSERT_NO_FATAL_FAILURE(ReadFinal(replaced));
-  ASSERT_NO_FATAL_FAILURE(check_corrected(replaced, 0));
+  ASSERT_NO_FATAL_FAILURE(
+      check_corrected(replaced, expected->response.usage.cached_tokens));
   retained.reset();
   IREE_ASSERT_OK(Open(corrected, "retained-again", &retained, "pre-turn"));
   ASSERT_NE(retained, nullptr);

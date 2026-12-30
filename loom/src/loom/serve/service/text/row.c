@@ -78,8 +78,9 @@ iree_status_t loom_serve_text_row_try_resume(loom_serve_text_row_t* row,
   return loom_serve_text_state_row_try_resume(row->state, out_resumed);
 }
 
-iree_status_t loom_serve_text_row_submit_pin(
-    loom_serve_text_row_t* row, loom_serve_text_checkpoint_t** out_checkpoint,
+static iree_status_t loom_serve_text_row_submit_pin_impl(
+    loom_serve_text_row_t* row, bool retain_prediction,
+    loom_serve_text_checkpoint_t** out_checkpoint,
     loom_runtime_execution_frontier_t* out_frontier) {
   *out_checkpoint = NULL;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
@@ -96,15 +97,29 @@ iree_status_t loom_serve_text_row_submit_pin(
   const iree_host_size_t index =
       (iree_host_size_t)(state - row->model->state.checkpoints.values);
   loom_serve_text_checkpoint_t* checkpoint = &row->model->checkpoints[index];
-  *checkpoint =
-      (loom_serve_text_checkpoint_t){.model = row->model,
-                                     .references = 1,
-                                     .state = state,
-                                     .has_prediction = row->has_prediction,
-                                     .token = row->transfer.token};
+  *checkpoint = (loom_serve_text_checkpoint_t){
+      .model = row->model,
+      .references = 1,
+      .state = state,
+      .has_prediction = retain_prediction && row->has_prediction,
+      .token = retain_prediction ? row->transfer.token : 0};
   *out_checkpoint = checkpoint;
   *out_frontier = loom_runtime_execution_frontier(row->model->execution);
   return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_row_submit_pin(
+    loom_serve_text_row_t* row, loom_serve_text_checkpoint_t** out_checkpoint,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  return loom_serve_text_row_submit_pin_impl(row, /*retain_prediction=*/true,
+                                             out_checkpoint, out_frontier);
+}
+
+iree_status_t loom_serve_text_row_submit_prefix_pin(
+    loom_serve_text_row_t* row, loom_serve_text_checkpoint_t** out_checkpoint,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  return loom_serve_text_row_submit_pin_impl(row, /*retain_prediction=*/false,
+                                             out_checkpoint, out_frontier);
 }
 
 iree_status_t loom_serve_text_row_try_pin(

@@ -1932,6 +1932,10 @@ iree_status_t loom_serve_text_model_complete_epoch(
       row->transfer.progress[0] = (int32_t)result.output_count;
       row->transfer.progress[7] =
           row->transfer.token == model->source.eos_token;
+    } else {
+      row->transfer.token = 0;
+      row->transfer.progress[0] = 0;
+      row->transfer.progress[7] = 0;
     }
   }
   model->invocation.span_count = 0;
