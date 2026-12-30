@@ -522,7 +522,7 @@ class ClientTest(unittest.TestCase):
                         {"stream": "false"},
                         {"stream": True, "stream_options": {"include_usage": "yes"}},
                         {"tools": {}},
-                        {"max_completion_tokens": 0},
+                        {"max_completion_tokens": -1},
                         {
                             "messages": [
                                 {"role": "user", "content": [{"type": "unknown"}]}
@@ -534,6 +534,12 @@ class ClientTest(unittest.TestCase):
                             address, self.body(**options), expected=400
                         )
                         self.assertIn("message", error["error"])
+                    warm = self.request(
+                        address, self.body(max_completion_tokens=0)
+                    )
+                    self.assertEqual(warm["choices"][0]["message"]["content"], "")
+                    self.assertEqual(warm["choices"][0]["finish_reason"], "length")
+                    self.assertEqual(warm["usage"]["completion_tokens"], 0)
                     self.check_completion(
                         self.request(address, self.body()), "bx", "length", 4, 2
                     )

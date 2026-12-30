@@ -309,8 +309,12 @@ deadline on the reply.
 the deployment default and the output that fits after the complete input,
 including retained history.
 When both have values, `max_completion_tokens` takes precedence. The selected
-limit must be an integer from 1 through 2147483647 and fit the deployment's
-context and output allowance.
+limit must be an integer from 0 through 2147483647 and fit the deployment's
+context and output allowance. An explicit limit of `0` performs prefill only
+(omitting the assistant generation prompt on chat requests so the warmed prefix
+remains a strict prefix of subsequent turns), populates the prefix cache when
+eligible, and completes with `finish_reason:"length"` and zero completion
+tokens.
 The limit counts selected tokens, including terminal EOS when generated, so
 completion-token usage can exceed the number of visibly decoded tokens.
 An oversized prompt or an explicit output limit that exceeds the remaining

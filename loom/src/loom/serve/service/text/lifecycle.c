@@ -380,6 +380,12 @@ void loom_serve_text_lifecycle_epoch(
             results[i].output_count;
       }
       session->request.completed.last_output_time = completed;
+    } else if (prefill && session->mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+               !session->request.chat.max_tokens &&
+               session->request.input.offset + results[i].known_count ==
+                   session->request.input.count &&
+               !session->request.completed.first_output_time) {
+      session->request.completed.first_output_time = completed;
     }
     if (results[i].proposal_count == UINT32_MAX) {
       session->request.completed.draft_counts_unknown = true;

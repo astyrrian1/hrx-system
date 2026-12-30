@@ -249,6 +249,12 @@ void loom_serve_text_session_append_tokens(
     loom_serve_text_chat_scratch_t* completion_scratch,
     iree_allocator_t scratch_allocator);
 
+// Completes a prefill-only (max_tokens == 0) generation request with empty
+// content and finish_reason="length" without creating reusable session history.
+void loom_serve_text_session_complete_empty(
+    loom_serve_text_session_t* session, iree_string_view_t model_name,
+    iree_string_builder_t* scratch, loom_serve_text_tool_calls_t* tool_calls);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

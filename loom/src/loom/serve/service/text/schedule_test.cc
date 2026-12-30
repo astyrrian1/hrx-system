@@ -53,4 +53,10 @@ TEST(TextScheduleTest, CompletionReservationHandlesWideSourcePages) {
   }
 }
 
+TEST(TextScheduleTest, ZeroOutputReservationCoversCompleteInputPages) {
+  EXPECT_EQ(loom_serve_text_request_reservation(128, 16, 0, 3, 16), 16u);
+  EXPECT_EQ(loom_serve_text_request_reservation(128, 17, 0, 3, 16), 32u);
+  EXPECT_EQ(loom_serve_text_request_reservation(128, 1, 0, 0, 16), 16u);
+}
+
 }  // namespace

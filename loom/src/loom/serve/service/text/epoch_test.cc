@@ -913,4 +913,39 @@ TEST(TextEpochTest, PrefillLimitCapsChunkAndSuppressesContinuation) {
   EXPECT_EQ(continuation.span_count, 0u);
 }
 
+TEST(TextEpochTest, ZeroOutputCountSuppressesSelectAcrossFirstAndContinuation) {
+  const loom_serve_text_epoch_options_t options = {
+      .model_mode = LOOM_SERVE_TEXT_MODE_GENERATE,
+      .context_capacity = 64,
+      .chunk_size = 8,
+      .continuation_epochs = 2,
+      .draft_depth = 3,
+      .token_capacity = 8,
+      .span_capacity = 1,
+  };
+  const int32_t tokens[12] = {};
+  const loom_serve_ready_span_t ready[] = {{12, 1}};
+  loom_serve_packed_span_t admitted_spans[1];
+  const auto first = loom_serve_admit_spans(1, ready, 8, 1, 0, admitted_spans);
+  const loom_serve_text_epoch_row_t rows[] = {{
+      .input_tokens = tokens,
+      .input_count = 12,
+      .output_count = 0,
+  }};
+  Epoch epoch(1);
+  const auto publication = loom_serve_text_epoch_admit(
+      &options, rows, 1, &first, admitted_spans, &epoch);
+  loom_serve_text_continuation_t continuation;
+  loom_serve_text_epoch_prepare_publication(&options, rows, 1, &publication,
+                                            publication.maximum_token_count,
+                                            &epoch, &continuation);
+  ASSERT_EQ(epoch.count, 1u);
+  EXPECT_EQ(epoch.spans[0].token_count, 8u);
+  EXPECT_EQ(epoch.spans[0].flags, 0u);
+  ASSERT_EQ(continuation.span_count, 1u);
+  EXPECT_EQ(continuation.spans[0].token_count, 4u);
+  EXPECT_EQ(continuation.spans[0].flags, 0u);
+  EXPECT_EQ(continuation.output_limits[0], 0u);
+}
+
 }  // namespace

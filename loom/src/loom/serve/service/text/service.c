@@ -665,7 +665,8 @@ static void loom_serve_text_publish_epoch(loom_serve_text_service_t* service,
         loom_serve_text_row_release_media(session->row);
       }
       if (session->request.input.offset == session->request.input.count) {
-        if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
+        if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+            session->request.chat.max_tokens) {
           session->request.phase = LOOM_SERVE_TEXT_REQUEST_DECODE;
         }
       }
@@ -711,6 +712,11 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
           session, service->lifecycle.name, output->output_count,
           output->tokens, &service->scratch, &service->tool_calls,
           &service->completion_scratch, iree_arena_allocator(&arena));
+    } else if (!session->request.chat.max_tokens &&
+               session->request.input.offset == session->request.input.count) {
+      loom_serve_text_session_complete_empty(session, service->lifecycle.name,
+                                             &service->scratch,
+                                             &service->tool_calls);
     }
   }
   iree_arena_deinitialize(&arena);
@@ -737,7 +743,13 @@ static void loom_serve_text_complete_output(
 static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
   bool has_output = service->capture != NULL;
   for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
-    has_output |= service->epoch.results[i].output_count != 0;
+    const loom_serve_text_session_t* session =
+        service->sessions[service->epoch.spans[i].row_index];
+    has_output |= service->epoch.results[i].output_count != 0 ||
+                  (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+                   !session->request.chat.max_tokens &&
+                   session->request.input.offset ==
+                       session->request.input.count);
   }
   if (has_output) {
     loom_serve_text_schedule_cpu(service, TEXT_CPU_WORK_OUTPUT,
@@ -772,6 +784,10 @@ static iree_status_t loom_serve_text_capture_prefix(
         session->request.input.offset == session->request.input.count &&
         session->request.input.count <= window &&
         loom_serve_text_row_position(session->row) == count;
+    const bool prefill_only_complete =
+        !session->request.chat.max_tokens &&
+        session->request.input.offset == session->request.input.count &&
+        loom_serve_text_row_position(session->row) == count;
     // Share state built from cold prefill or a shared prefill checkpoint.
     // Even with all input IDs present, a completed row can carry decode state
     // that differs numerically from prefill of the same IDs.
@@ -796,7 +812,7 @@ static iree_status_t loom_serve_text_capture_prefix(
             : session->request.input.origin +
                   iree_min(session->request.input.count, window);
     const iree_host_size_t extension_start =
-        (cold_single_chunk || at_media_boundary)
+        (cold_single_chunk || prefill_only_complete || at_media_boundary)
             ? count
             : input_count - iree_min(input_count, window);
     bool evicted = false;
