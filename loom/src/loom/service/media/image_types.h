@@ -40,4 +40,14 @@ typedef struct loom_service_media_image_info_t {
   loom_service_media_digest_t digest;
 } loom_service_media_image_info_t;
 
+
+// Audio payload constants carried in the finite media packet plane.
+// format == LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV marks a 16 kHz mono/stereo
+// PCM16 WAV input decoded to normalized float32 mono samples ([-1.0, 1.0]).
+// width/display_width carry sample_count, height/display_height are 1, and
+// pixel_format carries sizeof(float) (4 bytes per sample).
+#define LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV ((iree_codec_image_format_t)0x100u)
+#define LOOM_SERVICE_MEDIA_AUDIO_SAMPLE_RATE_16K 16000u
+#define LOOM_SERVICE_MEDIA_AUDIO_MAX_SAMPLES (30u * 16000u)
+
 #endif  // LOOM_SERVICE_MEDIA_IMAGE_TYPES_H_

@@ -657,4 +657,122 @@ TEST(ImageTest, OwnsInspectedBytesAfterTransportReuse) {
                                           255, 255}));
 }
 
+
+namespace {
+
+std::string MakeWav16kPcm16(uint16_t channels, uint32_t sample_rate,
+                            const std::vector<int16_t>& samples) {
+  const uint32_t data_bytes = static_cast<uint32_t>(samples.size() * 2);
+  const uint32_t riff_size = 36 + data_bytes;
+  std::string out;
+  auto push_u16 = [&](uint16_t v) {
+    out.push_back(static_cast<char>(v & 0xFF));
+    out.push_back(static_cast<char>((v >> 8) & 0xFF));
+  };
+  auto push_u32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
+  };
+  out.append("RIFF", 4);
+  push_u32(riff_size);
+  out.append("WAVEfmt ", 8);
+  push_u32(16);
+  push_u16(1);  // PCM
+  push_u16(channels);
+  push_u32(sample_rate);
+  push_u32(sample_rate * channels * 2);
+  push_u16(channels * 2);
+  push_u16(16);
+  out.append("data", 4);
+  push_u32(data_bytes);
+  for (int16_t x : samples) push_u16(static_cast<uint16_t>(x));
+  return out;
+}
+
+std::string B64EncodeLocal(const std::string& bytes) {
+  static const char kTab[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < bytes.size(); i += 3) {
+    uint32_t n = (static_cast<uint8_t>(bytes[i]) << 16);
+    if (i + 1 < bytes.size()) n |= (static_cast<uint8_t>(bytes[i + 1]) << 8);
+    if (i + 2 < bytes.size()) n |= static_cast<uint8_t>(bytes[i + 2]);
+    out.push_back(kTab[(n >> 18) & 63]);
+    out.push_back(kTab[(n >> 12) & 63]);
+    out.push_back(i + 1 < bytes.size() ? kTab[(n >> 6) & 63] : '=');
+    out.push_back(i + 2 < bytes.size() ? kTab[n & 63] : '=');
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(ImageTest, AudioWav16kDecodesToNormalizedMonoFloat32) {
+  const std::string wav = MakeWav16kPcm16(1, 16000, {0, 16384, -16384, 32767});
+  const std::string b64 = B64EncodeLocal(wav);
+  loom_service_media_image_source_t src = {
+      .value = iree_make_string_view(b64.data(), b64.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  loom_service_media_image_limits_t limits = {
+      .compressed_bytes = 65536, .width = 16, .height = 16, .pixels = 256,
+  };
+  loom_service_media_image_input_t input = {};
+  IREE_ASSERT_OK(loom_service_media_image_input_initialize(
+      src, &limits, iree_allocator_system(), &input));
+  EXPECT_EQ(input.info.image.format, LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV);
+  EXPECT_EQ(input.info.image.width, 4u);
+  EXPECT_EQ(input.info.image.height, 1u);
+  EXPECT_EQ(input.info.pixel_length, 16u);
+  std::vector<uint8_t> out_bytes(input.info.pixel_length);
+  const loom_service_media_image_input_t* ptrs[] = {&input};
+  iree_byte_span_t spans[] = {iree_make_byte_span(out_bytes.data(), out_bytes.size())};
+  iree_status_t st = iree_ok_status();
+  IREE_ASSERT_OK(loom_service_media_image_decode_batch(
+      1, ptrs, spans, iree_allocator_system(), &st));
+  IREE_ASSERT_OK(st);
+  const float* f = reinterpret_cast<const float*>(out_bytes.data());
+  EXPECT_NEAR(f[0], 0.0f, 1e-6f);
+  EXPECT_NEAR(f[1], 0.5f, 1e-6f);
+  EXPECT_NEAR(f[2], -0.5f, 1e-6f);
+  EXPECT_NEAR(f[3], 32767.0f / 32768.0f, 1e-6f);
+  loom_service_media_image_input_release_data(&input);
+}
+
+TEST(ImageTest, AudioWav16kStereoDownmixesAndBadSampleRateRejected) {
+  const std::string stereo = MakeWav16kPcm16(2, 16000, {16384, -16384, 16384, 16384});
+  const std::string b64_s = B64EncodeLocal(stereo);
+  loom_service_media_image_source_t src_s = {
+      .value = iree_make_string_view(b64_s.data(), b64_s.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  loom_service_media_image_limits_t limits = {
+      .compressed_bytes = 65536, .width = 16, .height = 16, .pixels = 256,
+  };
+  loom_service_media_image_input_t input = {};
+  IREE_ASSERT_OK(loom_service_media_image_input_initialize(
+      src_s, &limits, iree_allocator_system(), &input));
+  std::vector<uint8_t> out_bytes(input.info.pixel_length);
+  const loom_service_media_image_input_t* ptrs[] = {&input};
+  iree_byte_span_t spans[] = {iree_make_byte_span(out_bytes.data(), out_bytes.size())};
+  iree_status_t st = iree_ok_status();
+  IREE_ASSERT_OK(loom_service_media_image_decode_batch(
+      1, ptrs, spans, iree_allocator_system(), &st));
+  IREE_ASSERT_OK(st);
+  const float* f = reinterpret_cast<const float*>(out_bytes.data());
+  EXPECT_NEAR(f[0], 0.0f, 1e-6f);
+  EXPECT_NEAR(f[1], 0.5f, 1e-6f);
+  loom_service_media_image_input_release_data(&input);
+
+  const std::string bad_sr = MakeWav16kPcm16(1, 24000, {0, 100});
+  const std::string b64_b = B64EncodeLocal(bad_sr);
+  loom_service_media_image_source_t src_b = {
+      .value = iree_make_string_view(b64_b.data(), b64_b.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_b, &limits, iree_allocator_system(), &input));
+}
+
 }  // namespace

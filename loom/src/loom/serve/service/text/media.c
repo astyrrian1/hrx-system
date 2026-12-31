@@ -113,7 +113,8 @@ iree_status_t loom_serve_text_media_apply_message_plan(
     // Inspection emits inputs in message/part order. Equal endpoints establish
     // that this entire contiguous range belongs to one content part.
     if (first->content_ordinal != last->content_ordinal ||
-        (first->kind == LOOM_SERVE_TEXT_CHAT_CONTENT_IMAGE &&
+        ((first->kind == LOOM_SERVE_TEXT_CHAT_CONTENT_IMAGE ||
+          first->kind == LOOM_SERVE_TEXT_CHAT_CONTENT_AUDIO) &&
          input_count != 1)) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "source projection %zu crosses content parts", i);

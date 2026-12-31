@@ -40,6 +40,7 @@ typedef enum loom_serve_text_chat_content_kind_e {
   LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT = 0,
   LOOM_SERVE_TEXT_CHAT_CONTENT_IMAGE = 1,
   LOOM_SERVE_TEXT_CHAT_CONTENT_VIDEO = 2,
+  LOOM_SERVE_TEXT_CHAT_CONTENT_AUDIO = 3,
 } loom_serve_text_chat_content_kind_t;
 
 // Source-visible message-local frame facts. Width and height are little-endian

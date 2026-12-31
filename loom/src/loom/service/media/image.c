@@ -111,11 +111,132 @@ static iree_status_t loom_service_media_image_source_decode(
   return status;
 }
 
+
+// Parse RIFF/WAVE PCM16 header and locate the data subchunk bounds.
+// Accepts 16 kHz mono or stereo signed 16-bit PCM (1..480000 frames).
+static iree_status_t loom_service_media_wav_parse(
+    iree_const_byte_span_t wav, uint32_t* out_channels,
+    uint32_t* out_frames, iree_host_size_t* out_data_offset,
+    iree_host_size_t* out_data_length) {
+  if (wav.data_length < 44 ||
+      memcmp(wav.data, "RIFF", 4) != 0 ||
+      memcmp(wav.data + 8, "WAVE", 4) != 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "input_audio must be a valid RIFF/WAVE file");
+  }
+  bool have_fmt = false;
+  bool have_data = false;
+  uint16_t audio_format = 0;
+  uint16_t channels = 0;
+  uint32_t sample_rate = 0;
+  uint16_t bits_per_sample = 0;
+  iree_host_size_t data_offset = 0;
+  iree_host_size_t data_length = 0;
+  iree_host_size_t pos = 12;
+  while (pos + 8 <= wav.data_length) {
+    const uint8_t* hdr = wav.data + pos;
+    const uint32_t chunk_len = iree_unaligned_load_le_u32(hdr + 4);
+    const iree_host_size_t body = pos + 8;
+    if (chunk_len > wav.data_length - body) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "WAV chunk length exceeds payload size");
+    }
+    if (memcmp(hdr, "fmt ", 4) == 0) {
+      if (chunk_len < 16) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "WAV fmt chunk is truncated");
+      }
+      audio_format = iree_unaligned_load_le_u16(wav.data + body);
+      channels = iree_unaligned_load_le_u16(wav.data + body + 2);
+      sample_rate = iree_unaligned_load_le_u32(wav.data + body + 4);
+      bits_per_sample = iree_unaligned_load_le_u16(wav.data + body + 14);
+      have_fmt = true;
+    } else if (memcmp(hdr, "data", 4) == 0) {
+      data_offset = body;
+      data_length = chunk_len;
+      have_data = true;
+      if (have_fmt) break;
+    }
+    iree_host_size_t step = (iree_host_size_t)chunk_len + (chunk_len & 1u);
+    if (step > wav.data_length - body) break;
+    pos = body + step;
+  }
+  if (!have_fmt || !have_data) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "WAV payload is missing fmt or data chunk");
+  }
+  if (audio_format != 1 || bits_per_sample != 16 ||
+      (channels != 1 && channels != 2) ||
+      sample_rate != LOOM_SERVICE_MEDIA_AUDIO_SAMPLE_RATE_16K) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "input_audio WAV must be 16 kHz mono or stereo 16-bit PCM");
+  }
+  const iree_host_size_t frame_bytes = (iree_host_size_t)channels * 2u;
+  const iree_host_size_t frames = data_length / frame_bytes;
+  if (!frames || frames > LOOM_SERVICE_MEDIA_AUDIO_MAX_SAMPLES) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "input_audio WAV must contain between 1 and %" PRIu32 " samples",
+        (uint32_t)LOOM_SERVICE_MEDIA_AUDIO_MAX_SAMPLES);
+  }
+  *out_channels = channels;
+  *out_frames = (uint32_t)frames;
+  *out_data_offset = data_offset;
+  *out_data_length = frames * frame_bytes;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_service_media_audio_decode_wav(
+    iree_const_byte_span_t wav, iree_byte_span_t dest) {
+  uint32_t channels = 0, frames = 0;
+  iree_host_size_t data_offset = 0, data_length = 0;
+  IREE_RETURN_IF_ERROR(loom_service_media_wav_parse(
+      wav, &channels, &frames, &data_offset, &data_length));
+  const iree_host_size_t required = (iree_host_size_t)frames * sizeof(float);
+  if (dest.data_length != required) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "audio destination has %zu bytes but WAV requires %zu",
+        dest.data_length, required);
+  }
+  const uint8_t* src = wav.data + data_offset;
+  float* out = (float*)dest.data;
+  const float scale = 1.0f / (32768.0f * (float)channels);
+  for (uint32_t i = 0; i < frames; ++i) {
+    int32_t acc = 0;
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+      int16_t s = (int16_t)iree_unaligned_load_le_u16(
+          src + ((iree_host_size_t)i * channels + ch) * 2u);
+      acc += s;
+    }
+    out[i] = (float)acc * scale;
+  }
+  return iree_ok_status();
+}
+
 static iree_status_t loom_service_media_image_inspect_compressed(
     iree_codec_image_format_t format, iree_const_byte_span_t compressed,
     const loom_service_media_image_limits_t* limits,
     loom_service_media_image_info_t* out_info) {
   memset(out_info, 0, sizeof(*out_info));
+  if (format == LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV) {
+    uint32_t channels = 0, frames = 0;
+    iree_host_size_t data_offset = 0, data_length = 0;
+    IREE_RETURN_IF_ERROR(loom_service_media_wav_parse(
+        compressed, &channels, &frames, &data_offset, &data_length));
+    out_info->image.format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV;
+    out_info->image.width = frames;
+    out_info->image.height = 1u;
+    out_info->image.orientation = 1u;
+    out_info->image.pixel_format = (iree_codec_image_pixel_format_t)sizeof(float);
+    out_info->display_width = frames;
+    out_info->display_height = 1u;
+    out_info->compressed_length = compressed.data_length;
+    out_info->pixel_length = (iree_host_size_t)frames * sizeof(float);
+    loom_service_media_digest_compute(compressed, &out_info->digest);
+    return iree_ok_status();
+  }
   const iree_codec_image_codec_t* codec =
       loom_service_media_image_codec(format);
   if (!codec) {
@@ -172,8 +293,13 @@ iree_status_t loom_service_media_image_input_initialize(
   memset(out_input, 0, sizeof(*out_input));
   iree_codec_image_format_t format;
   iree_byte_span_t compressed;
+  const iree_host_size_t max_bytes =
+      (source.format == LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV &&
+       limits->compressed_bytes < (4u * 1024u * 1024u))
+          ? (4u * 1024u * 1024u)
+          : limits->compressed_bytes;
   IREE_RETURN_IF_ERROR(loom_service_media_image_source_decode(
-      source, limits->compressed_bytes, host_allocator, &format, &compressed));
+      source, max_bytes, host_allocator, &format, &compressed));
   iree_status_t status = loom_service_media_image_inspect_compressed(
       format,
       iree_make_const_byte_span(compressed.data, compressed.data_length),
@@ -232,6 +358,15 @@ iree_status_t loom_service_media_image_decode_batch(
           IREE_STATUS_INVALID_ARGUMENT,
           "pixel destination has %zu bytes but image requires %zu",
           pixels[i].data_length, inputs[i]->info.pixel_length);
+    }
+  }
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    if (inputs[i]->info.image.format == LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV &&
+        iree_status_is_ok(out_statuses[i])) {
+      out_statuses[i] = loom_service_media_audio_decode_wav(
+          iree_make_const_byte_span(inputs[i]->compressed_data,
+                                    inputs[i]->info.compressed_length),
+          pixels[i]);
     }
   }
   const iree_codec_image_codec_t* const* codecs = NULL;

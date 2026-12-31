@@ -508,6 +508,39 @@ static iree_status_t loom_serve_text_chat_video_part(
       LOOM_SERVE_TEXT_CHAT_IMAGE_DETAIL_AUTO);
 }
 
+
+static iree_status_t loom_serve_text_chat_audio_part(
+    loom_serve_text_chat_content_t* content, iree_host_size_t content_ordinal,
+    const loom_serve_text_chat_field_t* field) {
+  if (field->type != IREE_JSON_VALUE_TYPE_OBJECT) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "input_audio must be an object with data and format");
+  }
+  loom_serve_text_chat_field_t fields[] = {
+      {"data", LOOM_SERVE_TEXT_CHAT_STRING},
+      {"format", LOOM_SERVE_TEXT_CHAT_STRING}};
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
+      field->value, IREE_ARRAYSIZE(fields), fields));
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[1]));
+  if (!iree_string_view_equal_case(fields[1].value, IREE_SV("wav"))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "input_audio format must be wav");
+  }
+  const loom_service_media_image_source_t source = {
+      .value = fields[0].value,
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  const uint32_t image_begin =
+      (uint32_t)(content->chat->images.count - content->first_image);
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_inspect_image(
+      content, content_ordinal, LOOM_SERVE_TEXT_CHAT_CONTENT_AUDIO, source,
+      LOOM_SERVE_TEXT_CHAT_IMAGE_DETAIL_AUTO, 0.0));
+  return loom_serve_text_chat_content_record(
+      content, LOOM_SERVE_TEXT_CHAT_CONTENT_AUDIO, 0, 0, image_begin, 1,
+      LOOM_SERVE_TEXT_CHAT_IMAGE_DETAIL_AUTO);
+}
+
 static iree_status_t loom_serve_text_chat_ordered_content_part(
     void* user_data, iree_host_size_t index, iree_json_value_type_t type,
     iree_string_view_t value) {
@@ -520,13 +553,14 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
       {"type", LOOM_SERVE_TEXT_CHAT_STRING},
       {"text", LOOM_SERVE_TEXT_CHAT_STRING},
       {"image_url", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_OBJECT},
-      {"video_url", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_OBJECT}};
+      {"video_url", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_OBJECT},
+      {"input_audio", LOOM_SERVE_TEXT_CHAT_OBJECT}};
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
       value, IREE_ARRAYSIZE(fields), fields));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
   if (iree_string_view_equal(fields[0].value, IREE_SV("text"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[1]));
-    if (fields[2].value.data || fields[3].value.data) {
+    if (fields[2].value.data || fields[3].value.data || fields[4].value.data) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "text content parts cannot contain media");
     }
@@ -548,7 +582,7 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
   }
   if (iree_string_view_equal(fields[0].value, IREE_SV("image_url"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[2]));
-    if (fields[1].value.data || fields[3].value.data) {
+    if (fields[1].value.data || fields[3].value.data || fields[4].value.data) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
           "image content parts cannot contain text or video_url");
@@ -557,16 +591,25 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
   }
   if (iree_string_view_equal(fields[0].value, IREE_SV("video_url"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[3]));
-    if (fields[1].value.data || fields[2].value.data) {
+    if (fields[1].value.data || fields[2].value.data || fields[4].value.data) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
           "video content parts cannot contain text or image_url");
     }
     return loom_serve_text_chat_video_part(content, index, &fields[3]);
   }
+  if (iree_string_view_equal(fields[0].value, IREE_SV("input_audio"))) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[4]));
+    if (fields[1].value.data || fields[2].value.data || fields[3].value.data) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "input_audio content parts cannot contain text, image_url, or video_url");
+    }
+    return loom_serve_text_chat_audio_part(content, index, &fields[4]);
+  }
   return iree_make_status(
       IREE_STATUS_INVALID_ARGUMENT,
-      "content part type must be text, image_url, or video_url");
+      "content part type must be text, image_url, video_url, or input_audio");
 }
 
 static iree_status_t loom_serve_text_chat_ordered_content(
