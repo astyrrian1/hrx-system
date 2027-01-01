@@ -1767,6 +1767,24 @@ iree_hal_memory_mapping_operation_t loom_runtime_memory_operation_mapping(
   return mapping->operation;
 }
 
+iree_host_size_t loom_runtime_memory_operation_planned_bind_count(
+    const loom_runtime_memory_operation_t* operation) {
+  return operation && !operation->releasing && !operation->relocation
+             ? operation->plan.count
+             : 0;
+}
+
+iree_hal_buffer_binding_t loom_runtime_memory_operation_planned_bind(
+    const loom_runtime_memory_operation_t* operation, iree_host_size_t index) {
+  IREE_ASSERT(operation && !operation->releasing && !operation->relocation &&
+              index < operation->plan.count);
+  const loom_runtime_backing_run_t* run = &operation->plan.runs[index];
+  return (iree_hal_buffer_binding_t){
+      run->buffer->address.handle,
+      run->index * run->buffer->geometry.mapping_size,
+      loom_runtime_memory_range_length(run->buffer, run->index, run->count)};
+}
+
 iree_hal_buffer_binding_t loom_runtime_memory_operation_backing(
     const loom_runtime_memory_operation_t* operation,
     iree_host_size_t edit_index) {

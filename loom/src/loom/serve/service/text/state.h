@@ -302,6 +302,16 @@ void loom_serve_text_state_backing_update(
     loom_serve_text_state_t* state,
     const loom_runtime_memory_operation_t* operation);
 
+// Enqueues zero-fills on the model execution timeline for every newly bound
+// elastic backing range in |operation|. Caller must have already ordered
+// |state->execution| after |operation|'s mapping readiness (via barrier or
+// await) and must invoke this at most once per commit operation (transfer
+// failure is terminal, matching loom_runtime_execution_barrier). No-op when
+// |operation| is NULL or has no planned binds.
+iree_status_t loom_serve_text_state_zero_committed_backing(
+    loom_serve_text_state_t* state,
+    const loom_runtime_memory_operation_t* operation);
+
 // Initializes placement for newly introduced logical IDs. Existing IDs retain
 // their facts because source resize preserves recurrent and cache geometry.
 void loom_serve_text_state_backing_extend(loom_serve_text_state_t* state,

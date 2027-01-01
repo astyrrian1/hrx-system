@@ -783,6 +783,10 @@ static iree_status_t loom_serve_text_try_back_compaction(
           state->execution,
           (iree_hal_semaphore_list_t){1, &state->memory.backing.semaphore,
                                       &state->memory.backing.value});
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_text_state_zero_committed_backing(
+            state, state->memory.backing.operation);
+      }
     }
   }
   iree_allocator_free(state->host_allocator, commitments);

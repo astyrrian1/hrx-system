@@ -657,4 +657,54 @@ TEST_F(MemoryMappingTest, WholeAndPackedClaimsShareDistinctParentClasses) {
   EXPECT_EQ(after.reserve_count, before.reserve_count);
 }
 
+TEST_F(MemoryMappingTest, PlannedBindsReportOnlyNewCommitRangesBeforeAwait) {
+  EXPECT_EQ(loom_runtime_memory_operation_planned_bind_count(nullptr), 0u);
+  const auto geometry = loom_runtime_pool_state_geometry(storage_owner);
+  const uint64_t page = geometry.mapping_size;
+  IREE_ASSERT_OK(loom_runtime_virtual_buffer_allocate(
+      pool, geometry, 3 * page, 256, &statistics[0], &first));
+
+  loom_runtime::testing::MappingQueue::Gate gate;
+  IREE_ASSERT_OK(gate.Arm(mapping_queue));
+  const loom_runtime_memory_range_t fresh = {first, 0, 2 * page};
+  loom_runtime_memory_admission_t admission =
+      LOOM_RUNTIME_MEMORY_ADMISSION_CAPACITY;
+  loom_runtime_memory_operation_t* operation = nullptr;
+  IREE_ASSERT_OK(loom_runtime_memory_pool_commit_async(
+      pool, 1, &fresh, nullptr, 0, &admission, &operation));
+  ASSERT_EQ(admission, LOOM_RUNTIME_MEMORY_ADMISSION_AVAILABLE);
+  ASSERT_NE(operation, nullptr);
+  // Available synchronously before awaiting native mapping completion.
+  EXPECT_FALSE(loom_runtime_memory_operation_is_complete(operation));
+  ASSERT_EQ(loom_runtime_memory_operation_planned_bind_count(operation), 1u);
+  const iree_hal_buffer_binding_t planned =
+      loom_runtime_memory_operation_planned_bind(operation, 0);
+  EXPECT_EQ(planned.buffer, loom_runtime_virtual_buffer_handle(first));
+  EXPECT_EQ(planned.offset, 0u);
+  EXPECT_EQ(planned.length, 2 * page);
+  gate.Open();
+  {
+    const auto completed = AwaitOperation(operation);
+    IREE_ASSERT_OK(loom_runtime_memory_operation_query_status(operation));
+  }
+
+  // Re-committing already-backed ranges produces no operation and 0 binds.
+  operation = nullptr;
+  IREE_ASSERT_OK(loom_runtime_memory_pool_commit_async(
+      pool, 1, &fresh, nullptr, 0, &admission, &operation));
+  EXPECT_EQ(admission, LOOM_RUNTIME_MEMORY_ADMISSION_AVAILABLE);
+  EXPECT_EQ(operation, nullptr);
+  EXPECT_EQ(loom_runtime_memory_operation_planned_bind_count(operation), 0u);
+
+  // Trim/unbind operations report 0 planned binds.
+  IREE_ASSERT_OK(loom_runtime_memory_pool_trim_async(pool, 1, &fresh, nullptr,
+                                                     0, &operation));
+  ASSERT_NE(operation, nullptr);
+  EXPECT_EQ(loom_runtime_memory_operation_planned_bind_count(operation), 0u);
+  {
+    const auto trimmed = AwaitOperation(operation);
+    IREE_ASSERT_OK(loom_runtime_memory_operation_query_status(operation));
+  }
+}
+
 }  // namespace

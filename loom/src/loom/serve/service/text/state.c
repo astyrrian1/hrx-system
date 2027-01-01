@@ -213,6 +213,92 @@ static iree_status_t loom_serve_text_row_initialize(
   return status;
 }
 
+static bool loom_serve_text_state_owns_virtual_buffer(
+    const loom_serve_text_state_t* state, iree_hal_buffer_t* handle) {
+  for (iree_host_size_t i = 0; i < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
+       ++i) {
+    if (state->memory.buffers[i] &&
+        loom_runtime_virtual_buffer_handle(state->memory.buffers[i]) ==
+            handle) {
+      return true;
+    }
+  }
+  return false;
+}
+
+iree_status_t loom_serve_text_state_zero_committed_backing(
+    loom_serve_text_state_t* state,
+    const loom_runtime_memory_operation_t* operation) {
+  if (!state->execution || !operation) {
+    return iree_ok_status();
+  }
+  const iree_host_size_t run_count =
+      loom_runtime_memory_operation_planned_bind_count(operation);
+  if (!run_count) {
+    return iree_ok_status();
+  }
+  static const uint32_t kZero = 0;
+  iree_hal_transfer_operation_t fills[64];
+  iree_hal_fill_region_t regions[IREE_ARRAYSIZE(fills)];
+  iree_host_size_t count = 0;
+  bool has_pending = false;
+  iree_hal_buffer_binding_t pending = {0};
+  uint64_t completion = 0;
+  iree_status_t status = iree_ok_status();
+  for (iree_host_size_t i = 0; i < run_count && iree_status_is_ok(status); ++i) {
+    const iree_hal_buffer_binding_t range =
+        loom_runtime_memory_operation_planned_bind(operation, i);
+    if (!range.length ||
+        !loom_serve_text_state_owns_virtual_buffer(state, range.buffer)) {
+      continue;
+    }
+    if (has_pending && pending.buffer == range.buffer &&
+        range.offset >= pending.offset &&
+        range.offset - pending.offset == pending.length) {
+      pending.length += range.length;
+      continue;
+    }
+    if (has_pending) {
+      regions[count] = (iree_hal_fill_region_t){
+          .row_length = pending.length, .row_count = 1, .slice_count = 1};
+      fills[count] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_FILL,
+          .fill = {.target_buffer = pending.buffer,
+                   .target_offset = pending.offset,
+                   .region = &regions[count],
+                   .pattern = &kZero,
+                   .pattern_length =
+                       ((pending.offset | pending.length) & 3) ? 1 : 4}};
+      ++count;
+      if (count == IREE_ARRAYSIZE(fills)) {
+        status = loom_runtime_execution_transfer(state->execution, count, fills,
+                                                 &completion);
+        count = 0;
+      }
+    }
+    pending = range;
+    has_pending = true;
+  }
+  if (iree_status_is_ok(status) && has_pending) {
+    regions[count] = (iree_hal_fill_region_t){
+        .row_length = pending.length, .row_count = 1, .slice_count = 1};
+    fills[count] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_FILL,
+        .fill = {.target_buffer = pending.buffer,
+                 .target_offset = pending.offset,
+                 .region = &regions[count],
+                 .pattern = &kZero,
+                 .pattern_length =
+                     ((pending.offset | pending.length) & 3) ? 1 : 4}};
+    ++count;
+  }
+  if (iree_status_is_ok(status) && count) {
+    status = loom_runtime_execution_transfer(state->execution, count, fills,
+                                             &completion);
+  }
+  return status;
+}
+
 // Direct state users join publication before updating logical placement from
 // the native transaction's retained edits.
 static iree_status_t loom_serve_text_try_commit(
@@ -237,6 +323,7 @@ static iree_status_t loom_serve_text_try_commit(
       status, loom_runtime_memory_operation_query_status(operation));
   if (iree_status_is_ok(status)) {
     loom_serve_text_state_backing_update(state, operation);
+    status = loom_serve_text_state_zero_committed_backing(state, operation);
   }
   loom_runtime_memory_operation_free(operation);
   return status;
@@ -505,10 +592,12 @@ static iree_status_t loom_serve_text_order_backing(
   if (!state->memory.backing.operation) {
     return iree_ok_status();
   }
-  return loom_runtime_execution_barrier(
+  IREE_RETURN_IF_ERROR(loom_runtime_execution_barrier(
       state->execution,
       (iree_hal_semaphore_list_t){1, &state->memory.backing.semaphore,
-                                  &state->memory.backing.value});
+                                  &state->memory.backing.value}));
+  return loom_serve_text_state_zero_committed_backing(
+      state, state->memory.backing.operation);
 }
 
 iree_status_t loom_serve_text_state_row_submit_pin(

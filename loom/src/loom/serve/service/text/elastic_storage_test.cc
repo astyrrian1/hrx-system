@@ -1364,4 +1364,166 @@ TEST_F(ElasticTextServiceTest, EndpointAliasesShareOneSuspendedPayload) {
   }
 }
 
+TEST_F(ElasticTextServiceTest, RecycledDirtyPagesAreZeroedOnKvCommit) {
+  const iree_device_size_t slab_size =
+      loom_runtime_test_application_options_default().slab_size;
+  const auto state_geometry = loom_runtime_pool_state_geometry(storage_owner_);
+  const iree_device_size_t page_size = state_geometry.mapping_size;
+  const iree_device_size_t poison_bytes = 3 * slab_size;
+  auto* memory_pool = loom_runtime_pool_memory(storage_owner_);
+
+  auto options = ModelOptions();
+  options.context_capacity = slab_size;
+  options.pool_capacity = 2 * options.context_capacity;
+  loom_serve_text_model_t* source = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &options, host_allocator_, &source));
+  const auto release_model = [](loom_serve_text_model_t* model) {
+    IREE_EXPECT_OK(loom_serve_text_model_free(model));
+  };
+  const std::unique_ptr<loom_serve_text_model_t, decltype(release_model)> owner(
+      source, release_model);
+  auto* state = &source->state;
+  ASSERT_NE(state->memory.pool, nullptr);
+  ASSERT_GT(state->storage.region_count, 0u);
+
+  // Poison 3 full slabs with FP16 NaN (0x7FFF7FFF) and return them to the
+  // pool's warm cache so both the reservation commit and the cross-page
+  // state_grow commit strictly recycle dirty physical pages rather than fresh
+  // OS-zeroed memory.
+  loom_runtime_storage_statistics_t poison_stats = {0};
+  loom_runtime_virtual_buffer_t* poison = nullptr;
+  IREE_ASSERT_OK(loom_runtime_virtual_buffer_allocate(
+      memory_pool, state_geometry, poison_bytes, 256, &poison_stats, &poison));
+  const auto free_poison = [](loom_runtime_virtual_buffer_t* buffer) {
+    IREE_EXPECT_OK(loom_runtime_virtual_buffer_free(buffer));
+  };
+  std::unique_ptr<loom_runtime_virtual_buffer_t, decltype(free_poison)>
+      poison_owner(poison, free_poison);
+  IREE_ASSERT_OK(loom_runtime_virtual_buffer_commit(poison, 0, poison_bytes));
+  const uint32_t kFp16NanPattern = 0x7FFF7FFFu;
+  const iree_hal_fill_region_t fill_region = {
+      .row_length = poison_bytes, .row_count = 1, .slice_count = 1};
+  const iree_hal_transfer_operation_t fill_op = {
+      .type = IREE_HAL_TRANSFER_OPERATION_TYPE_FILL,
+      .fill = {.target_buffer = loom_runtime_virtual_buffer_handle(poison),
+               .target_offset = 0,
+               .region = &fill_region,
+               .pattern = &kFp16NanPattern,
+               .pattern_length = sizeof(kFp16NanPattern)}};
+  uint64_t completion = 0;
+  IREE_ASSERT_OK(loom_runtime_execution_transfer(state->execution, 1, &fill_op,
+                                                 &completion));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+
+  // Verify poison stuck on both the first and last page before returning them.
+  for (iree_device_size_t off : {iree_device_size_t{0},
+                                 poison_bytes - page_size}) {
+    std::vector<uint8_t> check(page_size, 0);
+    const iree_hal_transfer_region_t check_region = {
+        .row_length = page_size, .row_count = 1, .slice_count = 1};
+    const iree_hal_transfer_operation_t check_op = {
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+        .download = {
+            .source_buffer = loom_runtime_virtual_buffer_handle(poison),
+            .source_offset = off,
+            .target = check.data(),
+            .region = &check_region}};
+    IREE_ASSERT_OK(loom_runtime_execution_transfer(state->execution, 1,
+                                                   &check_op, &completion));
+    IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+    ASSERT_EQ(check[0], 0xFFu) << "poison failed at offset " << off;
+    ASSERT_EQ(check[1], 0x7Fu) << "poison failed at offset " << off;
+  }
+
+  const loom_runtime_memory_range_t release = {poison, 0, poison_bytes};
+  loom_runtime_memory_operation_t* trim_op = nullptr;
+  IREE_ASSERT_OK(loom_runtime_memory_pool_trim_async(memory_pool, 1, &release,
+                                                     nullptr, 0, &trim_op));
+  loom_runtime_memory_operation_await(trim_op);
+  IREE_ASSERT_OK(loom_runtime_memory_operation_query_status(trim_op));
+  loom_runtime_memory_operation_free(trim_op);
+  poison_owner.reset();
+  const auto after_poison_trim = loom_runtime_memory_pool_statistics(memory_pool);
+  ASSERT_GE(after_poison_trim.cached_bytes, poison_bytes);
+  const uint64_t committed_before_reserve = after_poison_trim.committed_bytes;
+
+  // Path 2 (order_backing via row_try_reserve): reserve a row without
+  // prefilling it so KV bytes are never written by kernels.
+  auto* row = loom_serve_text_model_row(source, 0);
+  bool admitted = false;
+  IREE_ASSERT_OK(loom_serve_text_row_try_reserve(
+      row, LOOM_SERVE_TEXT_RESERVE_FRESH, nullptr, 4, &admitted));
+  ASSERT_TRUE(admitted);
+  IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+  const auto after_reserve = loom_runtime_memory_pool_statistics(memory_pool);
+  // Prove the commit recycled cached poisoned pages rather than growing OS
+  // backing.
+  ASSERT_EQ(after_reserve.committed_bytes, committed_before_reserve);
+  ASSERT_LT(after_reserve.cached_bytes, after_poison_trim.cached_bytes);
+
+  const auto& region = state->storage.regions[0];
+  iree_hal_buffer_t* arena =
+      *loom_serve_text_state_allocation(state, region.allocation);
+  ASSERT_NE(arena, nullptr);
+  const uint32_t first_block = state->cache.maps[0];
+  const iree_device_size_t kv_offset =
+      region.blocks.origin + first_block * region.blocks.block_bytes;
+  std::vector<uint8_t> kv_bytes(region.blocks.block_bytes, 0xAAu);
+  const iree_hal_transfer_region_t dl_region = {
+      .row_length = kv_bytes.size(), .row_count = 1, .slice_count = 1};
+  const iree_hal_transfer_operation_t dl_op = {
+      .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+      .download = {.source_buffer = arena,
+                   .source_offset = kv_offset,
+                   .target = kv_bytes.data(),
+                   .region = &dl_region}};
+  IREE_ASSERT_OK(
+      loom_runtime_execution_transfer(state->execution, 1, &dl_op, &completion));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+  for (size_t i = 0; i < kv_bytes.size(); ++i) {
+    ASSERT_EQ(kv_bytes[i], 0u)
+        << "reservation-committed KV byte " << i << " was not zeroed";
+  }
+
+  // Path 1 (try_commit via loom_serve_text_state_grow): advance past the first
+  // committed backing unit so state_grow must commit a distinct recycled dirty
+  // page/slab.
+  const iree_device_size_t kv_commit_unit =
+      state->memory.buffers[region.allocation] ? slab_size : page_size;
+  const uint32_t blocks_per_unit = static_cast<uint32_t>(
+      iree_host_size_ceil_div(kv_commit_unit, region.blocks.block_bytes));
+  const uint32_t grow_extent =
+      static_cast<uint32_t>((blocks_per_unit + 1) * state->storage.block_size);
+  ASSERT_LE(grow_extent, options.context_capacity);
+  const int32_t dummy_token = 0;
+  const loom_serve_text_span_t span = {
+      .row_index = 0, .token_count = 1, .token_ids = &dummy_token};
+  IREE_ASSERT_OK(loom_serve_text_state_grow(
+      state, 1, &span, &grow_extent, (loom_runtime_memory_headroom_t){0}));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+  const auto after_grow = loom_runtime_memory_pool_statistics(memory_pool);
+  ASSERT_EQ(after_grow.committed_bytes, committed_before_reserve);
+  ASSERT_LT(after_grow.cached_bytes, after_reserve.cached_bytes);
+
+  const uint32_t grown_block = state->cache.maps[blocks_per_unit];
+  const iree_device_size_t grown_offset =
+      region.blocks.origin + grown_block * region.blocks.block_bytes;
+  ASSERT_NE(grown_offset / kv_commit_unit, kv_offset / kv_commit_unit);
+  std::vector<uint8_t> grown_bytes(region.blocks.block_bytes, 0xAAu);
+  const iree_hal_transfer_operation_t grown_dl_op = {
+      .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+      .download = {.source_buffer = arena,
+                   .source_offset = grown_offset,
+                   .target = grown_bytes.data(),
+                   .region = &dl_region}};
+  IREE_ASSERT_OK(loom_runtime_execution_transfer(state->execution, 1,
+                                                 &grown_dl_op, &completion));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(state->execution));
+  for (size_t i = 0; i < grown_bytes.size(); ++i) {
+    ASSERT_EQ(grown_bytes[i], 0u)
+        << "state_grow-committed KV byte " << i << " was not zeroed";
+  }
+}
+
 }  // namespace
