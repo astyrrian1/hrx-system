@@ -1246,6 +1246,23 @@ void loom_serve_realtime_service_free(loom_serve_realtime_service_t* service) {
   iree_allocator_free(service->host_allocator, service);
 }
 
+static loom_service_snapshot_t loom_serve_realtime_snapshot(void* self) {
+  loom_serve_realtime_service_t* service = self;
+  loom_service_snapshot_t snapshot = {.phase = "idle"};
+  for (uint32_t i = 0; i < service->max_sessions; ++i) {
+    if (service->slots[i].socket == NULL) continue;
+    if (service->slots[i].session_started) {
+      ++snapshot.active_requests;
+    } else {
+      ++snapshot.queued_requests;
+    }
+  }
+  snapshot.phase = snapshot.active_requests   ? "streaming"
+                   : snapshot.queued_requests ? "connected"
+                                              : "idle";
+  return snapshot;
+}
+
 loom_serve_service_t loom_serve_realtime_service_interface(
     loom_serve_realtime_service_t* service) {
   static const loom_runtime_service_vtable_t vtable = {
@@ -1266,6 +1283,7 @@ loom_serve_service_t loom_serve_realtime_service_interface(
                    loom_serve_service_endpoint(LOOM_SERVICE_KIND_REALTIME),
                .accept = loom_serve_realtime_http_accept},
       .kind = LOOM_SERVICE_KIND_REALTIME,
+      .snapshot = loom_serve_realtime_snapshot,
       .telemetry = {.counters = &service->counters, .latency = NULL},
       .capabilities = {
           .input_modalities = {IREE_ARRAYSIZE(io_audio), io_audio},
