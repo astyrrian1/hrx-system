@@ -766,7 +766,11 @@ static iree_status_t loom_serve_realtime_load_wav_mono_f32(
                      (float)frame_samples);
       if (max_frames == 0) max_frames = 1;
       const uint32_t max_samples = max_frames * frame_samples;
-      if (total_samples > max_samples) total_samples = max_samples;
+      uint32_t start_sample = 0;
+      if (total_samples > max_samples) {
+        start_sample = total_samples - max_samples;
+        total_samples = max_samples;
+      }
       const uint32_t frames =
           (total_samples + frame_samples - 1u) / frame_samples;
       const uint64_t padded_samples = (uint64_t)frames * (uint64_t)frame_samples;
@@ -778,14 +782,14 @@ static iree_status_t loom_serve_realtime_load_wav_mono_f32(
         memset(samples, 0, (size_t)(padded_samples * sizeof(float)));
         if (audio_fmt == 1) {
           for (uint32_t i = 0; i < total_samples; ++i) {
-            const uint16_t raw =
-                loom_serve_realtime_read_u16_le(pcm_data + (size_t)i * 2u);
+            const uint16_t raw = loom_serve_realtime_read_u16_le(
+                pcm_data + (size_t)(start_sample + i) * 2u);
             samples[i] = (float)((int16_t)raw) * (1.0f / 32768.0f);
           }
         } else {
           for (uint32_t i = 0; i < total_samples; ++i) {
             float v = 0.0f;
-            memcpy(&v, pcm_data + (size_t)i * 4u, sizeof(v));
+            memcpy(&v, pcm_data + (size_t)(start_sample + i) * 4u, sizeof(v));
             samples[i] = isfinite(v) ? v : 0.0f;
           }
         }
@@ -1945,6 +1949,23 @@ static iree_status_t loom_serve_realtime_session_reset(
         status = loom_runtime_execution_execute(
             rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_FLOW],
             flow_bt, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        const int dp = (int)(s->frame_pos & 1u);
+        const int dq = 1 - dp;
+        iree_hal_buffer_binding_t dec_bindings[5] = {
+            loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(s->decoder_state[dq],
+                                     rt->spec.dec_state_bytes),
+            loom_serve_realtime_bind(s->decoder_state[dp],
+                                     rt->spec.dec_state_bytes),
+            loom_serve_realtime_bind(s->pcm_out, rt->pcm_bytes),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t dec_bt = {5, dec_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_DECODE],
+            dec_bt, &signal);
       }
       if (iree_status_is_ok(status)) run_opening_flow = true;
     }
