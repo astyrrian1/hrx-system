@@ -114,6 +114,10 @@ struct loom_serve_text_service_t {
   loom_serve_text_epoch_t epoch;
   // Independent known-input output bytes retained through response CPU release.
   loom_serve_text_capture_snapshot_t* capture;
+  // Optional native consumer for device-resident encode captures.
+  loom_serve_text_capture_sink_t capture_sink;
+  // Device-resident encode capture retained through output CPU release.
+  loom_serve_text_capture_t* device_capture;
   // One delivery receipt retaining validated names through device readiness.
   loom_serve_text_checkpoint_operation_t control;
   // Stateless CPU input queries, independent of generation rows and capacity.

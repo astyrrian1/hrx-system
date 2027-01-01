@@ -11,6 +11,7 @@
 
 #include "iree/base/internal/json.h"
 #include "iree/base/internal/unicode.h"
+#include "loom/serve/service/text/capture.h"
 #include "loom/service/json.h"
 
 typedef struct loom_serve_speech_field_t {
@@ -220,8 +221,98 @@ static iree_status_t loom_serve_speech_request_decode(
       iree_string_builder_view(&request->instructions), request->speed);
 }
 
+iree_status_t loom_serve_speech_tap24_validate_buffer(
+    iree_device_size_t conditioning_capacity, uint32_t dim, uint32_t tokens,
+    iree_device_size_t* out_data_bytes) {
+  if (out_data_bytes) {
+    *out_data_bytes = 0;
+  }
+  if (!tokens || tokens > LOOM_SERVE_SPEECH_TAP24_MAX_TOKENS) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "tap24 token count %u out of range [1, %u]", tokens,
+        LOOM_SERVE_SPEECH_TAP24_MAX_TOKENS);
+  }
+  if (dim != LOOM_SERVE_SPEECH_TAP24_DIM) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "tap24 hidden dim %u does not match expected %u",
+                            dim, LOOM_SERVE_SPEECH_TAP24_DIM);
+  }
+  const iree_device_size_t data_bytes =
+      (iree_device_size_t)tokens * (iree_device_size_t)dim * sizeof(float);
+  if (data_bytes > LOOM_SERVE_SPEECH_TAP24_DATA_BYTES) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "tap24 data size %" PRIdsz " exceeds slot limit %u",
+                            data_bytes, LOOM_SERVE_SPEECH_TAP24_DATA_BYTES);
+  }
+  const iree_device_size_t required =
+      (iree_device_size_t)LOOM_SERVE_SPEECH_TAP24_DATA_OFFSET + data_bytes;
+  if (conditioning_capacity < required) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "speech conditioning buffer %" PRIdsz " smaller than tap24 requirement %" PRIdsz,
+        conditioning_capacity, required);
+  }
+  if (out_data_bytes) {
+    *out_data_bytes = data_bytes;
+  }
+  return iree_ok_status();
+}
+
+void loom_serve_speech_tap24_encode_header(
+    uint32_t layer, uint32_t dim, uint32_t tokens,
+    uint8_t out_header[LOOM_SERVE_SPEECH_TAP24_HEADER_BYTES]) {
+  memset(out_header, 0, LOOM_SERVE_SPEECH_TAP24_HEADER_BYTES);
+  iree_unaligned_store_le_u32(out_header + 0, LOOM_SERVE_SPEECH_TAP24_MAGIC);
+  iree_unaligned_store_le_u32(out_header + 4, LOOM_SERVE_SPEECH_TAP24_VERSION);
+  iree_unaligned_store_le_u32(out_header + 8, layer);
+  iree_unaligned_store_le_u32(out_header + 12, tokens);
+  iree_unaligned_store_le_u32(out_header + 16, dim);
+  iree_unaligned_store_le_u32(out_header + 20,
+                              LOOM_SERVE_SPEECH_TAP24_DTYPE_F32);
+  iree_unaligned_store_le_u32(out_header + 24, dim * sizeof(float));
+  iree_unaligned_store_le_u32(out_header + 28,
+                              LOOM_SERVE_SPEECH_TAP24_FLAGS_ACTIVE);
+}
+
+iree_status_t loom_serve_speech_request_attach_tap_capture(
+    loom_serve_speech_request_t* request,
+    struct loom_serve_text_capture_t* capture, iree_host_size_t span,
+    uint32_t layer, uint32_t dim, uint32_t tokens) {
+  if (!request || !capture) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "tap24 attach requires non-null request and capture");
+  }
+  if (!tokens || tokens > LOOM_SERVE_SPEECH_TAP24_MAX_TOKENS) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "tap24 token count %u out of range [1, %u]", tokens,
+        LOOM_SERVE_SPEECH_TAP24_MAX_TOKENS);
+  }
+  if (dim != LOOM_SERVE_SPEECH_TAP24_DIM) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "tap24 hidden dim %u does not match expected %u",
+                            dim, LOOM_SERVE_SPEECH_TAP24_DIM);
+  }
+  if (span >= loom_serve_text_capture_span_count(capture)) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "tap24 span %zu exceeds capture span count %zu", span,
+        loom_serve_text_capture_span_count(capture));
+  }
+  loom_serve_text_capture_retain(capture);
+  loom_serve_text_capture_release(request->conditioning.tap_capture);
+  request->conditioning.tap_capture = capture;
+  request->conditioning.tap_span = span;
+  request->conditioning.tap_layer = layer;
+  request->conditioning.tap_dim = dim;
+  request->conditioning.tap_tokens = tokens;
+  return iree_ok_status();
+}
+
 void loom_serve_speech_request_deinitialize(
     loom_serve_speech_request_t* request) {
+  loom_serve_text_capture_release(request->conditioning.tap_capture);
   iree_string_builder_deinitialize(&request->input);
   iree_string_builder_deinitialize(&request->voice);
   iree_string_builder_deinitialize(&request->instructions);

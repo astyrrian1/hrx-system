@@ -29,6 +29,7 @@
 #include "loom/runtime/program/tokenizer_load.h"
 #include "loom/runtime/storage/rows.h"
 #include "loom/serve/service/speech/control.h"
+#include "loom/serve/service/text/capture.h"
 #include "loomc/iree.h"
 
 typedef struct loom_serve_speech_model_stage_t {
@@ -59,6 +60,18 @@ typedef struct loom_serve_speech_invocation_t {
   bool preparing_voice;
   // Playback position after the most recently collected block.
   uint64_t frame_position;
+  // Retained Thinker tap_24 capture transferred from request until uploaded.
+  loom_serve_text_capture_t* tap_capture;
+  // Span index within tap_capture.
+  iree_host_size_t tap_span;
+  // Thinker layer index encoded into TAP2 header.
+  uint32_t tap_layer;
+  // Hidden dimension per token (2048).
+  uint32_t tap_dim;
+  // Number of token rows (1..512).
+  uint32_t tap_tokens;
+  // True once the tap_24 D2D copy and header upload have been queued.
+  bool tap_uploaded;
 } loom_serve_speech_invocation_t;
 
 struct loom_serve_speech_model_t {
@@ -140,6 +153,11 @@ struct loom_serve_speech_model_t {
     iree_vm_buffer_t* plan;
     // Accepted compact input and output roots, relinquished after submission.
     iree_hal_buffer_t* buffers[2];
+    // Number of selected handles in invocations for this cohort.
+    iree_host_size_t count;
+    // Retained Thinker tap_24 capture whose D2D copy runs in this batch.
+    // Released once the batch frontier retires in release_batch.
+    loom_serve_text_capture_t* tap_capture;
   } batch;
   // Bounded host feedback, exclusive through source completion and encoding.
   iree_byte_span_t output;
@@ -236,11 +254,13 @@ static iree_status_t loom_serve_speech_model_destroy_resources(
     while (model->invocations) {
       loom_serve_speech_invocation_t* invocation = model->invocations;
       model->invocations = invocation->next;
+      loom_serve_text_capture_release(invocation->tap_capture);
       iree_vm_buffer_release(invocation->state);
       iree_vm_buffer_release(invocation->payload);
       iree_vm_buffer_release(invocation->work);
       iree_allocator_free(model->host_allocator, invocation);
     }
+    loom_serve_text_capture_release(model->batch.tap_capture);
     iree_vm_buffer_release(model->control.initial_conditioning);
     iree_vm_buffer_release(model->control.feedback);
     iree_vm_buffer_release(model->batch.payload);
@@ -1087,6 +1107,7 @@ static void loom_serve_speech_invocation_free(
   if (invocation->next) {
     invocation->next->previous_next = invocation->previous_next;
   }
+  loom_serve_text_capture_release(invocation->tap_capture);
   iree_vm_buffer_release(invocation->state);
   iree_vm_buffer_release(invocation->payload);
   iree_vm_buffer_release(invocation->work);
@@ -1108,6 +1129,7 @@ static iree_status_t loom_serve_speech_invocation_prepare(
   loom_serve_speech_invocation_t* invocation = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(
       model->host_allocator, sizeof(*invocation), (void**)&invocation));
+  memset(invocation, 0, sizeof(*invocation));
   iree_vm_buffer_retain(state);
   iree_vm_buffer_retain(payload);
   invocation->state = state;
@@ -1184,9 +1206,50 @@ static iree_status_t loom_serve_speech_generator_prepare(
     status = iree_vm_buffer_ptr_from_variant_borrowed(&model->control.vm_types,
                                                       results[1], &payload);
   }
+  if (iree_status_is_ok(status) && iree_status_is_ok(out_rejection->status) &&
+      request->conditioning.tap_capture) {
+    const loom_serve_speech_conditioning_t* cond = &request->conditioning;
+    iree_device_size_t data_bytes = 0;
+    iree_status_t tap_status = loom_serve_speech_tap24_validate_buffer(
+        model->conditioning_capacity, cond->tap_dim, cond->tap_tokens,
+        &data_bytes);
+    if (iree_status_is_ok(tap_status) &&
+        cond->tap_span >=
+            loom_serve_text_capture_span_count(cond->tap_capture)) {
+      tap_status = iree_make_status(
+          IREE_STATUS_OUT_OF_RANGE,
+          "tap24 span %zu exceeds capture span count %zu", cond->tap_span,
+          loom_serve_text_capture_span_count(cond->tap_capture));
+    }
+    if (iree_status_is_ok(tap_status)) {
+      const iree_hal_buffer_ref_t span_ref =
+          loom_serve_text_capture_span(cond->tap_capture, cond->tap_span);
+      if (span_ref.length != data_bytes) {
+        tap_status = iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "tap24 span length %" PRIdsz " does not match expected %" PRIdsz,
+            span_ref.length, data_bytes);
+      }
+    }
+    if (!iree_status_is_ok(tap_status)) {
+      out_rejection->has_explanation = true;
+      out_rejection->status = tap_status;
+    }
+  }
   if (iree_status_is_ok(status) && iree_status_is_ok(out_rejection->status)) {
     status = loom_serve_speech_invocation_prepare(
         model, row_index, state, payload, out_invocation, out_rejection);
+  }
+  if (iree_status_is_ok(status) && iree_status_is_ok(out_rejection->status) &&
+      request->conditioning.tap_capture) {
+    loom_serve_speech_invocation_t* invocation = *out_invocation;
+    loom_serve_text_capture_retain(request->conditioning.tap_capture);
+    invocation->tap_capture = request->conditioning.tap_capture;
+    invocation->tap_span = request->conditioning.tap_span;
+    invocation->tap_layer = request->conditioning.tap_layer;
+    invocation->tap_dim = request->conditioning.tap_dim;
+    invocation->tap_tokens = request->conditioning.tap_tokens;
+    invocation->tap_uploaded = false;
   }
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(results));
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));
@@ -1411,6 +1474,9 @@ static iree_status_t loom_serve_speech_generator_prepare_work(
 
 static void loom_serve_speech_generator_release_batch(void* self) {
   loom_serve_speech_model_t* model = self;
+  loom_serve_text_capture_release(model->batch.tap_capture);
+  model->batch.tap_capture = NULL;
+  model->batch.count = 0;
   iree_vm_buffer_release(model->batch.payload);
   model->batch.payload = NULL;
   iree_vm_buffer_release(model->batch.plan);
@@ -1495,10 +1561,94 @@ static iree_status_t loom_serve_speech_generator_prepare_batch(
     for (iree_host_size_t i = 0; i < count; ++i) {
       model->batch.invocations[i] = invocations[i];
     }
+    model->batch.count = count;
   } else {
     loom_serve_speech_generator_release_batch(model);
   }
   return status;
+}
+
+static iree_status_t loom_serve_speech_submit_tap_conditioning(
+    loom_serve_speech_model_t* model) {
+  loom_serve_speech_invocation_t* tap_inv = NULL;
+  for (iree_host_size_t i = 0; i < model->batch.count; ++i) {
+    loom_serve_speech_invocation_t* inv = model->batch.invocations[i];
+    if (inv->tap_capture && !inv->tap_uploaded) {
+      if (tap_inv) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "multiple un-uploaded tap24 captures cannot share one cohort slot");
+      }
+      tap_inv = inv;
+    }
+  }
+  if (!tap_inv) {
+    return iree_ok_status();
+  }
+  iree_hal_buffer_t* conditioning =
+      loom_runtime_rows_buffer(&model->state, LOOM_RUNTIME_ROWS_CONDITIONING);
+  if (!conditioning) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "speech conditioning buffer is not allocated");
+  }
+  iree_device_size_t data_bytes = 0;
+  IREE_RETURN_IF_ERROR(loom_serve_speech_tap24_validate_buffer(
+      iree_hal_buffer_byte_length(conditioning), tap_inv->tap_dim,
+      tap_inv->tap_tokens, &data_bytes));
+  if (tap_inv->tap_span >=
+      loom_serve_text_capture_span_count(tap_inv->tap_capture)) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "tap24 span %zu exceeds capture span count %zu", tap_inv->tap_span,
+        loom_serve_text_capture_span_count(tap_inv->tap_capture));
+  }
+  const iree_hal_buffer_ref_t span_ref =
+      loom_serve_text_capture_span(tap_inv->tap_capture, tap_inv->tap_span);
+  if (!span_ref.buffer || span_ref.length != data_bytes) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "tap24 capture span is missing device buffer or length %" PRIdsz
+        " != %" PRIdsz,
+        span_ref.length, data_bytes);
+  }
+  const loom_runtime_execution_frontier_t ready =
+      loom_serve_text_capture_ready(tap_inv->tap_capture);
+  if (!ready.semaphores[0]) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "tap24 capture frontier semaphore is null");
+  }
+  IREE_RETURN_IF_ERROR(loom_runtime_execution_barrier(
+      model->execution,
+      (iree_hal_semaphore_list_t){1, (iree_hal_semaphore_t**)&ready.semaphores[0],
+                                  (uint64_t*)&ready.values[0]}));
+  // Transfer ownership to the batch now that execution depends on the capture.
+  // It is released strictly when release_batch runs after frontier retirement
+  // (or on model destruction after terminal failure).
+  model->batch.tap_capture = tap_inv->tap_capture;
+  tap_inv->tap_capture = NULL;
+  tap_inv->tap_uploaded = true;
+  uint8_t tap_header[LOOM_SERVE_SPEECH_TAP24_HEADER_BYTES];
+  loom_serve_speech_tap24_encode_header(tap_inv->tap_layer, tap_inv->tap_dim,
+                                        tap_inv->tap_tokens, tap_header);
+  const iree_hal_transfer_region_t regions[2] = {
+      {.row_length = data_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = sizeof(tap_header), .row_count = 1, .slice_count = 1},
+  };
+  const iree_hal_transfer_operation_t ops[2] = {
+      {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
+       .copy = {.source_buffer = span_ref.buffer,
+                .source_offset = span_ref.offset,
+                .target_buffer = conditioning,
+                .target_offset = LOOM_SERVE_SPEECH_TAP24_DATA_OFFSET,
+                .region = &regions[0]}},
+      {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+       .update = {.source_buffer = tap_header,
+                  .target_buffer = conditioning,
+                  .target_offset = LOOM_SERVE_SPEECH_TAP24_HEADER_OFFSET,
+                  .region = &regions[1]}},
+  };
+  uint64_t value = 0;
+  return loom_runtime_execution_transfer(model->execution, 2, ops, &value);
 }
 
 static iree_status_t loom_serve_speech_generator_submit(
@@ -1509,6 +1659,7 @@ static iree_status_t loom_serve_speech_generator_submit(
   IREE_RETURN_IF_ERROR(iree_vm_buffer_map_read(
       model->batch.payload, 0, iree_vm_buffer_length(model->batch.payload),
       &payload));
+  IREE_RETURN_IF_ERROR(loom_serve_speech_submit_tap_conditioning(model));
   iree_hal_pool_reservation_request_t requests[IREE_ARRAYSIZE(model->storage)];
   memcpy(requests, model->storage, sizeof(requests));
   requests[0].allocation_size = payload.data_length;

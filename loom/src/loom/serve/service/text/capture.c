@@ -202,6 +202,11 @@ loom_runtime_execution_frontier_t loom_serve_text_capture_ready(
   return capture->ready;
 }
 
+iree_host_size_t loom_serve_text_capture_span_count(
+    const loom_serve_text_capture_t* capture) {
+  return capture ? capture->span_count : 0;
+}
+
 iree_hal_buffer_ref_t loom_serve_text_capture_span(
     const loom_serve_text_capture_t* capture, iree_host_size_t span) {
   return (iree_hal_buffer_ref_t){.buffer = capture->buffer,

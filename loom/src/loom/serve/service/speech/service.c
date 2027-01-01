@@ -17,6 +17,7 @@
 #include "loom/serve/service/speech/stream.h"
 #include "loom/serve/service/speech/voice_http.h"
 #include "loom/serve/service/speech/voice_registry.h"
+#include "loom/serve/service/text/capture.h"
 #include "loom/service/kind.h"
 #include "loom/service/outcome.h"
 #include "loom/service/telemetry/heartbeat.h"
@@ -774,6 +775,14 @@ static void loom_serve_speech_collect(loom_serve_speech_service_t* service,
     loom_serve_speech_voice_request_deinitialize(
         &service->admission->job.upload);
   }
+  if (phase == SPEECH_PHASE_PREPARING && !service->admission->job.uploading &&
+      service->admission->job.request.conditioning.tap_capture) {
+    // The model invocation retained its own capture reference during prepare.
+    // Drop the request reference now so it is not held across decoding chunks.
+    loom_serve_text_capture_release(
+        service->admission->job.request.conditioning.tap_capture);
+    service->admission->job.request.conditioning.tap_capture = NULL;
+  }
   if (phase == SPEECH_PHASE_PREPARING) {
     service->admission->admission_start = iree_time_now();
   }
@@ -1019,6 +1028,34 @@ static void loom_serve_speech_enqueue(loom_serve_speech_service_t* service,
   }
 }
 
+static iree_status_t loom_serve_speech_validate_conditioning(
+    const loom_serve_speech_conditioning_t* cond) {
+  if (!cond->tap_capture) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "conditioned speech request requires tap_capture");
+  }
+  iree_device_size_t data_bytes = 0;
+  IREE_RETURN_IF_ERROR(loom_serve_speech_tap24_validate_buffer(
+      (iree_device_size_t)LOOM_SERVE_SPEECH_TAP24_DATA_OFFSET +
+          LOOM_SERVE_SPEECH_TAP24_DATA_BYTES,
+      cond->tap_dim, cond->tap_tokens, &data_bytes));
+  if (cond->tap_span >= loom_serve_text_capture_span_count(cond->tap_capture)) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "tap24 span %zu exceeds capture span count %zu", cond->tap_span,
+        loom_serve_text_capture_span_count(cond->tap_capture));
+  }
+  const iree_hal_buffer_ref_t span_ref =
+      loom_serve_text_capture_span(cond->tap_capture, cond->tap_span);
+  if (span_ref.length != data_bytes) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "tap24 span length %" PRIdsz " does not match expected %" PRIdsz,
+        span_ref.length, data_bytes);
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_speech_service_try_open(
     loom_serve_speech_service_t* service, loom_serve_speech_request_t* request,
     loom_serve_speech_stream_t** out_stream) {
@@ -1026,6 +1063,10 @@ iree_status_t loom_serve_speech_service_try_open(
   if (service->stopping) {
     return iree_make_status(IREE_STATUS_UNAVAILABLE,
                             "speech service is stopping");
+  }
+  if (request->conditioning.tap_capture) {
+    IREE_RETURN_IF_ERROR(
+        loom_serve_speech_validate_conditioning(&request->conditioning));
   }
   loom_serve_speech_row_t* row = NULL;
   if (!loom_serve_speech_can_admit(service, &row)) {
@@ -1049,6 +1090,22 @@ iree_status_t loom_serve_speech_service_try_open(
       &service->telemetry, pending.job.arrival_time);
   loom_serve_speech_enqueue(service, row, &pending);
   return iree_ok_status();
+}
+
+iree_status_t loom_serve_speech_service_try_open_conditioned(
+    loom_serve_speech_service_t* service, loom_serve_speech_request_t* request,
+    loom_serve_speech_stream_t** out_stream) {
+  if (out_stream) {
+    *out_stream = NULL;
+  }
+  if (!service || !request || !out_stream) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "conditioned speech open requires non-null service, request, and output");
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_serve_speech_validate_conditioning(&request->conditioning));
+  return loom_serve_speech_service_try_open(service, request, out_stream);
 }
 
 iree_status_t loom_serve_speech_service_try_upload_voice(

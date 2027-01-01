@@ -49,6 +49,8 @@ TEST_F(CaptureTest, SourceReusePreservesConcatenatedSpanMetadata) {
   IREE_ASSERT_OK(iree_vm_buffer_map_write(plan_, 0, sizeof(words_), &bytes));
   memset(bytes.data, 0xFF, bytes.data_length);
   iree_vm_buffer_release(std::exchange(plan_, nullptr));
+  EXPECT_EQ(loom_serve_text_capture_span_count(nullptr), 0u);
+  EXPECT_EQ(loom_serve_text_capture_span_count(capture_), 2u);
   const auto first = loom_serve_text_capture_span(capture_, 0);
   const auto second = loom_serve_text_capture_span(capture_, 1);
   EXPECT_EQ(first.offset, 0u);

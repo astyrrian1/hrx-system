@@ -57,6 +57,14 @@ iree_status_t loom_serve_speech_service_try_open(
     loom_serve_speech_service_t* service, loom_serve_speech_request_t* request,
     loom_serve_speech_stream_t** out_stream);
 
+// Opens a native conditioned synthesis stream carrying a Thinker tap_24 device
+// capture in request->conditioning. Validates tap_capture bounds and span
+// length before mutating request or admitting it to the queue. Failure or queue
+// pressure leaves request untouched.
+iree_status_t loom_serve_speech_service_try_open_conditioned(
+    loom_serve_speech_service_t* service, loom_serve_speech_request_t* request,
+    loom_serve_speech_stream_t** out_stream);
+
 // Reserves a unique voice ID and prepares it through the ordinary bounded
 // scheduler. Success moves request and returns a completion handle; OK with
 // NULL is queue pressure and leaves request unchanged. An existing or pending

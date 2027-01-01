@@ -17,11 +17,33 @@ loom_cc_library(
     srcs = ["request.c"],
     hdrs = ["request.h"],
     deps = [
+        "//loom/src/loom/serve/service/text:capture",
         "//loom/src/loom/service:json",
         "//loom/src/loom/service:outcome",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:json",
         "//runtime/src/iree/base/internal:unicode",
+    ],
+)
+
+loom_cc_test(
+    name = "tap_conditioning_test",
+    srcs = ["tap_conditioning_test.cc"],
+    deps = [
+        ":generator",
+        ":request",
+        ":service",
+        ":stream",
+        "//loom/src/loom/runtime/host",
+        "//loom/src/loom/serve/service",
+        "//loom/src/loom/serve/service/text:capture",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/vm",
     ],
 )
 
@@ -158,6 +180,7 @@ loom_cc_library(
     deps = [
         ":control",
         ":generator",
+        "//loom/src/loom/serve/service/text:capture",
         "//loom/binding/c:loomc",
         "//loom/src/loom/model:card",
         "//loom/src/loom/runtime/device",
@@ -343,6 +366,7 @@ loom_cc_library(
         ":generator",
         ":http",
         ":request",
+        "//loom/src/loom/serve/service/text:capture",
         ":statistics",
         ":stream",
         ":voice",

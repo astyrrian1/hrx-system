@@ -526,10 +526,16 @@ static iree_status_t loom_serve_text_try_submit_epoch(
   loom_runtime_residency_admission_t admission;
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  IREE_RETURN_IF_ERROR(loom_serve_text_epoch_try_submit(
-      service->model, service->scheduling.schedule_mode, &service->epoch,
-      continuation, &admission, encodes ? &service->capture : NULL,
-      &service->completion.frontier));
+  if (encodes && service->capture_sink.callback) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_model_try_submit_epoch(
+        service->model, service->epoch.count, service->epoch.spans, NULL, NULL,
+        &admission, &service->device_capture, &service->completion.frontier));
+  } else {
+    IREE_RETURN_IF_ERROR(loom_serve_text_epoch_try_submit(
+        service->model, service->scheduling.schedule_mode, &service->epoch,
+        continuation, &admission, encodes ? &service->capture : NULL,
+        &service->completion.frontier));
+  }
   if (admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                             "model residency is waiting for capacity");
@@ -696,12 +702,31 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
         session->request.phase = LOOM_SERVE_TEXT_REQUEST_COMPLETED;
         session->request.finish_reason = "stop";
       }
-      loom_serve_text_sink_t* sink = session->request.sink;
-      iree_status_t status = loom_serve_text_sink_append_sequence(
-          sink, iree_make_cstring_view(session->lifetime.name),
-          service->epoch.positions[i], output->known_count,
-          service->epoch.spans[i].token_ids,
-          loom_serve_text_capture_snapshot_span(service->capture, i), final);
+      iree_status_t status = iree_ok_status();
+      iree_const_byte_span_t snapshot_span = iree_const_byte_span_empty();
+      if (service->capture_sink.callback && service->device_capture) {
+        const loom_serve_text_capture_event_t event = {
+            .session_name = iree_make_cstring_view(session->lifetime.name),
+            .position = service->epoch.positions[i],
+            .token_count = output->known_count,
+            .token_ids = service->epoch.spans[i].token_ids,
+            .final = final,
+            .capture = service->device_capture,
+            .span_index = i,
+        };
+        status = service->capture_sink.callback(service->capture_sink.user_data,
+                                                &event);
+      } else {
+        snapshot_span =
+            loom_serve_text_capture_snapshot_span(service->capture, i);
+      }
+      if (iree_status_is_ok(status)) {
+        loom_serve_text_sink_t* sink = session->request.sink;
+        status = loom_serve_text_sink_append_sequence(
+            sink, iree_make_cstring_view(session->lifetime.name),
+            service->epoch.positions[i], output->known_count,
+            service->epoch.spans[i].token_ids, snapshot_span, final);
+      }
       if (!iree_status_is_ok(status)) {
         loom_serve_text_session_fail_delivery(session, status);
       } else {
@@ -728,6 +753,8 @@ static void loom_serve_text_complete_output(
     loom_serve_text_service_t* service) {
   loom_serve_text_capture_snapshot_release(service->capture);
   service->capture = NULL;
+  loom_serve_text_capture_release(service->device_capture);
+  service->device_capture = NULL;
   for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
     loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
@@ -741,7 +768,8 @@ static void loom_serve_text_complete_output(
 
 // Output processing borrows the VM only after any captured prefix has retired.
 static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
-  bool has_output = service->capture != NULL;
+  bool has_output =
+      service->capture != NULL || service->device_capture != NULL;
   for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
     const loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
@@ -977,6 +1005,7 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
   }
   loom_serve_text_stop(service, terminal_code);
   loom_serve_text_capture_snapshot_release(service->capture);
+  loom_serve_text_capture_release(service->device_capture);
   loom_serve_text_media_projector_free(service->projector);
   const iree_allocator_t host_allocator = service->host_allocator;
   loom_service_execution_reconfiguration_free(service->reconfiguration);
@@ -1034,6 +1063,12 @@ iree_status_t loom_serve_text_service_allocate(
         IREE_STATUS_INVALID_ARGUMENT,
         "packed or image submissions require epoch storage");
   }
+  if (options->capture_sink.callback &&
+      model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "text capture_sink requires LOOM_SERVE_TEXT_MODE_ENCODE");
+  }
   if (model_mode == LOOM_SERVE_TEXT_MODE_ENCODE &&
       (options->schedule_mode != LOOM_SERVICE_TEXT_SCHEDULE_PACKED ||
        options->image || options->prefix_cache_capacity ||
@@ -1086,6 +1121,7 @@ iree_status_t loom_serve_text_service_allocate(
       .host_allocator = host_allocator,
       .model = model,
       .image = options->image,
+      .capture_sink = options->capture_sink,
       .lifecycle = {.name = options->name,
                     .diagnostic_sink = options->diagnostic_sink},
       .max_sessions = options->max_sessions,

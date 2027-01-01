@@ -51,6 +51,8 @@ void loom_serve_text_capture_release(loom_serve_text_capture_t* capture);
 // consumer imports readiness and retains its view through queue retirement.
 loom_runtime_execution_frontier_t loom_serve_text_capture_ready(
     const loom_serve_text_capture_t* capture);
+iree_host_size_t loom_serve_text_capture_span_count(
+    const loom_serve_text_capture_t* capture);
 iree_hal_buffer_ref_t loom_serve_text_capture_span(
     const loom_serve_text_capture_t* capture, iree_host_size_t span);
 

@@ -20,6 +20,36 @@
 extern "C" {
 #endif
 
+// Borrowed device-resident capture notification emitted by an encode-mode
+// service when capture_sink is installed. The capture remains valid during the
+// callback; retain via loom_serve_text_capture_retain() to keep it afterward.
+typedef struct loom_serve_text_capture_event_t {
+  // Borrowed session/request identifier, valid during the callback.
+  iree_string_view_t session_name;
+  // Starting token position for this encoded span.
+  iree_host_size_t position;
+  // Number of known input tokens in this span.
+  iree_host_size_t token_count;
+  // Borrowed input token IDs for this span (token_count elements).
+  const int32_t* token_ids;
+  // True when this span completes the request's input sequence.
+  bool final;
+  // Borrowed device-resident capture from the encode epoch.
+  loom_serve_text_capture_t* capture;
+  // Cohort span index within capture.
+  iree_host_size_t span_index;
+} loom_serve_text_capture_event_t;
+
+typedef iree_status_t (*loom_serve_text_capture_sink_fn_t)(
+    void* user_data, const loom_serve_text_capture_event_t* event);
+
+// Optional native consumer for zero-copy device-resident encode captures.
+// Zero-initialized keeps the default /v1/sequences host-snapshot download path.
+typedef struct loom_serve_text_capture_sink_t {
+  loom_serve_text_capture_sink_fn_t callback;
+  void* user_data;
+} loom_serve_text_capture_sink_t;
+
 typedef struct loom_serve_text_service_options_t {
   // Borrowed deployment route name, outliving the service. Source identity and
   // chat policy remain owned by the model, independently of this route name.
@@ -69,6 +99,9 @@ typedef struct loom_serve_text_service_options_t {
   loom_service_history_mode_t history_mode;
   // Optional trusted host observation of settled request failures.
   loom_service_request_diagnostic_sink_t diagnostic_sink;
+  // Optional native device-capture sink for LOOM_SERVE_TEXT_MODE_ENCODE.
+  // NULL leaves /v1/sequences host-snapshot download behavior unchanged.
+  loom_serve_text_capture_sink_t capture_sink;
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;
