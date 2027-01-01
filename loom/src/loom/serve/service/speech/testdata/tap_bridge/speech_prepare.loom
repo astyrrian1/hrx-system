@@ -1,0 +1,25 @@
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+func.decl import("json") @members(%json: buffer) -> (buffer, i32, i64)
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.def public @prepare(%directory: buffer, %options: buffer) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, buffer, buffer, buffer, buffer) {
+  %c0 = scalar.constant 0 : i64
+  %c1 = scalar.constant 1 : i64
+  %init = buffer.constant utf8("capture_tap") : buffer
+  %s0 = func.call @stage(%init, %c0) : (buffer, i64) -> (i32)
+  %emit = buffer.constant utf8("emit_tap") : buffer
+  %s1 = func.call @stage(%emit, %c1) : (buffer, i64) -> (i32)
+  %rows = scalar.constant 1 : i64
+  %work_bytes = scalar.constant 64 : i64
+  %input = scalar.constant 16 : i64
+  // Exact omni_stage4_layout.h geometry: 131072 + 64 + 512 * 2048 * 4.
+  %conditioning_bytes = scalar.constant 4325440 : i64
+  // Room for 16-word TAP2 header + 128 * 2048 f32 payload (1048640 B).
+  %stream_bytes = scalar.constant 1048656 : i64
+  %output_bytes = scalar.constant 1048656 : i64
+  %frames = scalar.constant 262160 : i64
+  %rate = scalar.constant 24000 : i64
+  %empty = buffer.constant utf8("") : buffer
+  %name = buffer.constant utf8("tap-bridge-speech") : buffer
+  func.return %rows, %rows, %input, %conditioning_bytes, %stream_bytes, %work_bytes, %output_bytes, %output_bytes, %frames, %rate, %c1, %empty, %name, %empty, %empty : i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, buffer, buffer, buffer, buffer
+}

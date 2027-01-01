@@ -1158,7 +1158,27 @@ static iree_status_t loom_serve_speech_generator_prepare(
       iree_string_builder_view(&request->input),
       iree_string_builder_view(&request->voice),
       iree_string_builder_view(&request->instructions)};
+  uint8_t tap_header[LOOM_SERVE_SPEECH_TAP24_HEADER_BYTES];
+  iree_const_byte_span_t instruction_bytes =
+      iree_make_const_byte_span(strings[2].data, strings[2].size);
   iree_status_t status = iree_ok_status();
+  if (request->conditioning.tap_capture && strings[2].size == 0) {
+    const loom_serve_speech_conditioning_t* cond = &request->conditioning;
+    iree_device_size_t data_bytes = 0;
+    iree_status_t tap_status = loom_serve_speech_tap24_validate_buffer(
+        model->conditioning_capacity, cond->tap_dim, cond->tap_tokens,
+        &data_bytes);
+    if (!iree_status_is_ok(tap_status)) {
+      out_rejection->has_explanation = true;
+      out_rejection->status = tap_status;
+      iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));
+      return iree_ok_status();
+    }
+    loom_serve_speech_tap24_encode_header(cond->tap_layer, cond->tap_dim,
+                                          cond->tap_tokens, tap_header);
+    instruction_bytes =
+        iree_make_const_byte_span(tap_header, sizeof(tap_header));
+  }
   for (iree_host_size_t i = 0;
        i < IREE_ARRAYSIZE(strings) && iree_status_is_ok(status); ++i) {
     if (i == 1 && model->voice_capacity) {
@@ -1170,11 +1190,16 @@ static iree_status_t loom_serve_speech_generator_prepare(
     }
     // Source request state may retain a string beyond the invocation itself.
     // Its VM reference must own its bytes rather than borrowing the HTTP claim.
+    // For native tap_24 requests without explicit instructions, pass the
+    // synthesized 64-byte TAP2 header so non-UTF-8 token counts (>= 128) do not
+    // have to be smuggled through UTF-8 request validation.
     iree_vm_buffer_t* buffer = NULL;
-    status = iree_vm_buffer_clone(
-        IREE_VM_BUFFER_ACCESS_FLAG_READ,
-        iree_make_const_byte_span(strings[i].data, strings[i].size), 1,
-        model->host_allocator, &buffer);
+    const iree_const_byte_span_t payload_bytes =
+        i == 2 ? instruction_bytes
+               : iree_make_const_byte_span(strings[i].data, strings[i].size);
+    status = iree_vm_buffer_clone(IREE_VM_BUFFER_ACCESS_FLAG_READ,
+                                  payload_bytes, 1, model->host_allocator,
+                                  &buffer);
     if (iree_status_is_ok(status)) {
       arguments[1 + i] = iree_vm_buffer_variant_from_ptr_move(
           &model->control.vm_types, &buffer);

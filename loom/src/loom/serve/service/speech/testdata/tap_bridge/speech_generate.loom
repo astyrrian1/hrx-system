@@ -1,0 +1,111 @@
+target.decl @speech_target
+
+// Stage 0 (prefill): snapshot TAP2 header [131072..131135] and captured payload
+// [131136..131136 + tap_tokens*8192) into stream row so stage 1 can verify that
+// tap_capture is only needed during stage 0 and released before stage 1 runs.
+kernel.def target(@speech_target) @capture_tap_kernel() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%work: buffer, %request: buffer, %conditioning: buffer, %stream: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %req = buffer.view %request[%origin] : buffer -> view<4xi32>
+  %tok32 = view.load %req[0] : view<4xi32> -> i32
+  %flags32 = view.load %req[1] : view<4xi32> -> i32
+  %bounded_tok = scalar.assume %tok32 [range(%tok32, 0, 128)] : i32
+  %tok = index.cast %bounded_tok : i32 to index
+  %hdr_off = index.constant 131072 : offset
+  %src_hdr = buffer.view %conditioning[%hdr_off] : buffer -> view<16xi32>
+  %dst_hdr = buffer.view %stream[%origin] : buffer -> view<16xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %w = view.load %src_hdr[%i] : view<16xi32> -> i32
+    view.store %w, %dst_hdr[%i] : i32, view<16xi32>
+  }
+  %meta_off = index.constant 1048640 : offset
+  %meta = buffer.view %stream[%meta_off] : buffer -> view<4xi32>
+  view.store %tok32, %meta[0] : i32, view<4xi32>
+  view.store %flags32, %meta[1] : i32, view<4xi32>
+  %c0_i32 = scalar.constant 0 : i32
+  %has_tap = scalar.cmpi ne, %flags32, %c0_i32 : i32
+  scf.if %has_tap {
+    %data_off = index.constant 131136 : offset
+    %dst_data_base = index.constant 64 : offset
+    %row_bytes = index.constant 8192 : offset
+    %dim = index.constant 2048 : index
+    scf.for %t = [%c0 to %tok step %c1] {
+      %rel = index.scale %t, %row_bytes : index, offset -> offset
+      %s_off = index.add %data_off, %rel : offset
+      %d_off = index.add %dst_data_base, %rel : offset
+      %s_row = buffer.view %conditioning[%s_off] : buffer -> view<2048xi32>
+      %d_row = buffer.view %stream[%d_off] : buffer -> view<2048xi32>
+      scf.for %d = [%c0 to %dim step %c1] {
+        %v = view.load %s_row[%d] : view<2048xi32> -> i32
+        view.store %v, %d_row[%d] : i32, view<2048xi32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// Stage 1 (decode): emit output header + captured TAP2 header (16 words) +
+// captured payload (tap_tokens * 2048 words) into feedback buffer.
+kernel.def target(@speech_target) @emit_tap_kernel() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%work: buffer, %request: buffer, %conditioning: buffer, %stream: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %meta_off = index.constant 1048640 : offset
+  %meta = buffer.view %stream[%meta_off] : buffer -> view<4xi32>
+  %tok32 = view.load %meta[0] : view<4xi32> -> i32
+  %bounded_tok = scalar.assume %tok32 [range(%tok32, 0, 128)] : i32
+  %tok = index.cast %bounded_tok : i32 to index
+  %c2048 = scalar.constant 2048 : i32
+  %c16_i32 = scalar.constant 16 : i32
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %payload_words = scalar.muli %bounded_tok, %c2048 : i32
+  %frame_count = scalar.addi %c16_i32, %payload_words : i32
+  %out_hdr = buffer.view %output[%origin] : buffer -> view<4xi32>
+  view.store %c0_i32, %out_hdr[0] : i32, view<4xi32>
+  view.store %frame_count, %out_hdr[1] : i32, view<4xi32>
+  view.store %c1_i32, %out_hdr[2] : i32, view<4xi32>
+  view.store %c0_i32, %out_hdr[3] : i32, view<4xi32>
+  %src_tap_hdr = buffer.view %stream[%origin] : buffer -> view<16xi32>
+  %out_tap_off = index.constant 16 : offset
+  %dst_tap_hdr = buffer.view %output[%out_tap_off] : buffer -> view<16xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %w = view.load %src_tap_hdr[%i] : view<16xi32> -> i32
+    view.store %w, %dst_tap_hdr[%i] : i32, view<16xi32>
+  }
+  %src_data_base = index.constant 64 : offset
+  %dst_data_base = index.constant 80 : offset
+  %row_bytes = index.constant 8192 : offset
+  %dim = index.constant 2048 : index
+  scf.for %t = [%c0 to %tok step %c1] {
+    %rel = index.scale %t, %row_bytes : index, offset -> offset
+    %s_off = index.add %src_data_base, %rel : offset
+    %d_off = index.add %dst_data_base, %rel : offset
+    %s_row = buffer.view %stream[%s_off] : buffer -> view<2048xi32>
+    %d_row = buffer.view %output[%d_off] : buffer -> view<2048xi32>
+    scf.for %d = [%c0 to %dim step %c1] {
+      %v = view.load %s_row[%d] : view<2048xi32> -> i32
+      view.store %v, %d_row[%d] : i32, view<2048xi32>
+    }
+  }
+  kernel.return
+}
+
+command.def public @capture_tap() launch(%work: buffer, %request: buffer, %conditioning: buffer, %stream: buffer, %output: buffer) {
+  kernel.launch @capture_tap_kernel(%work, %request, %conditioning, %stream, %output) : (buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @emit_tap() launch(%work: buffer, %request: buffer, %conditioning: buffer, %stream: buffer, %output: buffer) {
+  kernel.launch @emit_tap_kernel(%work, %request, %conditioning, %stream, %output) : (buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -4,7 +4,8 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-load("//loom/build_tools/bazel:build_defs.bzl", "iree_select", "loom_cc_library", "loom_cc_test")
+load("//loom/binding/c:shared.bzl", "loomc_cc_binary")
+load("//loom/build_tools/bazel:build_defs.bzl", "iree_select", "loom_cc_library", "loom_cc_test", "loom_config_compatible_with")
 
 package(
     default_visibility = ["//loom/src/loom/serve:implementation"],
@@ -414,4 +415,112 @@ loom_cc_library(
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/threading",
     ],
+)
+
+loom_cc_test(
+    name = "tap_bridge_e2e_test",
+    size = "small",
+    srcs = ["tap_bridge_e2e_test.cc"],
+    data = [
+        "//loom/src/loom/serve/fixture/text:prepare.loom",
+        "//loom/src/loom/serve/fixture/text:sequence.loom",
+        "//loom/src/loom/serve/fixture/text:weights.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:speech_control.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:speech_generate.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:speech_prepare.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:text_advance.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:text_control.loom",
+        "//loom/src/loom/serve/service/speech/testdata/tap_bridge:text_storage.loom",
+    ],
+    env = {
+        "LOOM_TAP_BRIDGE_SPEECH_PREPARE": "$(rootpath //loom/src/loom/serve/service/speech/testdata/tap_bridge:speech_prepare.loom)",
+        "LOOM_TAP_BRIDGE_TEXT_PREPARE": "$(rootpath //loom/src/loom/serve/fixture/text:prepare.loom)",
+    },
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:x86_task_hal",
+    ]) + select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":model",
+        ":request",
+        ":service",
+        ":stream",
+        "//loom/binding/c/target/cpu:iree_hal",
+        "//loom/binding/c/target/x86",
+        "//loom/src/loom/runtime/device",
+        "//loom/src/loom/runtime/host",
+        "//loom/src/loom/serve/service",
+        "//loom/src/loom/serve/service/text:capture",
+        "//loom/src/loom/serve/service/text:model",
+        "//loom/src/loom/serve/service/text:service",
+        "//loom/src/loom/serve/testing:tcp_client",
+        "//loom/src/loom/serve/transport/http:listener",
+        "//loom/src/loom/serve/transport/http:server",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
+loomc_cc_binary(
+    name = "tap_bridge_runner",
+    srcs = ["tap_bridge_runner.cc"],
+    copts = iree_select({
+        "//loom/config/execute:x86_task_hal": ["-DLOOM_SERVE_CONFIG_HAVE_X86=1"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:amdgpu_hal": ["-DLOOM_SERVE_CONFIG_HAVE_AMDGPU=1"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:spirv_vulkan_hal": ["-DLOOM_SERVE_CONFIG_HAVE_SPIRV=1"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:xdna_hal": ["-DLOOM_SERVE_CONFIG_HAVE_XDNA=1"],
+        "//conditions:default": [],
+    }),
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":model",
+        ":request",
+        ":service",
+        ":stream",
+        ":voice_load",
+        "//loom/binding/c/target/configured",
+        "//loom/src/loom/runtime/device",
+        "//loom/src/loom/runtime/host",
+        "//loom/src/loom/runtime/storage:memory",
+        "//loom/src/loom/serve/server:configuration",
+        "//loom/src/loom/serve/service",
+        "//loom/src/loom/serve/service/text:capture",
+        "//loom/src/loom/serve/service/text:model",
+        "//loom/src/loom/serve/service/text:service",
+        "//loom/src/loom/serve/transport/http:listener",
+        "//loom/src/loom/serve/transport/http:server",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tooling:device_util",
+    ] + iree_select({
+        "//loom/config/execute:x86_task_hal": ["//loom/binding/c/target/cpu:iree_hal"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:amdgpu_hal": ["//loom/binding/c/target/amdgpu:iree_hal"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:spirv_vulkan_hal": ["//loom/binding/c/target/spirv:iree_hal"],
+        "//conditions:default": [],
+    }) + iree_select({
+        "//loom/config/execute:xdna_hal": ["//loom/binding/c/target/amd/xdna:iree_hal"],
+        "//conditions:default": [],
+    }),
 )

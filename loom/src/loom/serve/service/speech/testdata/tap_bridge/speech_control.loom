@@ -1,0 +1,139 @@
+type.decl import("hal", "buffer") @HalBuffer
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+func.decl import("runner") @execute_5(%stage: i32, %work: ptr<@HalBuffer>, %request: ptr<@HalBuffer>, %conditioning: ptr<@HalBuffer>, %stream: ptr<@HalBuffer>, %output: ptr<@HalBuffer>) -> (i64)
+func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offset: i64, %length: i64) -> (i64)
+
+func.def public @prepare_request(%model: buffer, %text: buffer, %voice: buffer, %instructions: buffer, %seed: i64, %speed: f32) -> (buffer, buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %hdr_bytes = index.constant 64 : offset
+  %instr_len = buffer.length %instructions
+  %has_hdr = index.cmp uge, %instr_len, %hdr_bytes : offset
+  %tap_tokens, %tap_flags = scf.if %has_hdr -> (i32, i32) {
+    %hdr = buffer.view %instructions[%origin] : buffer -> view<16xi32>
+    %magic = view.load %hdr[0] : view<16xi32> -> i32
+    %ver = view.load %hdr[1] : view<16xi32> -> i32
+    %layer = view.load %hdr[2] : view<16xi32> -> i32
+    %ntok = view.load %hdr[3] : view<16xi32> -> i32
+    %dim = view.load %hdr[4] : view<16xi32> -> i32
+    %dtype = view.load %hdr[5] : view<16xi32> -> i32
+    %stride = view.load %hdr[6] : view<16xi32> -> i32
+    %flags = view.load %hdr[7] : view<16xi32> -> i32
+    %exp_magic = scalar.constant 1413566514 : i32
+    %exp_layer = scalar.constant 24 : i32
+    %exp_dim = scalar.constant 2048 : i32
+    %exp_stride = scalar.constant 8192 : i32
+    %c128 = scalar.constant 128 : i32
+    %m_ok = scalar.cmpi eq, %magic, %exp_magic : i32
+    %v_ok = scalar.cmpi eq, %ver, %c1 : i32
+    %l_ok = scalar.cmpi eq, %layer, %exp_layer : i32
+    %d_ok = scalar.cmpi eq, %dim, %exp_dim : i32
+    %dt_ok = scalar.cmpi eq, %dtype, %c0 : i32
+    %s_ok = scalar.cmpi eq, %stride, %exp_stride : i32
+    %f_ok = scalar.cmpi eq, %flags, %c1 : i32
+    %t_pos = scalar.cmpi sgt, %ntok, %c0 : i32
+    %t_max = scalar.cmpi sle, %ntok, %c128 : i32
+    %ok0 = scalar.andi %m_ok, %v_ok : i1
+    %ok1 = scalar.andi %l_ok, %d_ok : i1
+    %ok2 = scalar.andi %dt_ok, %s_ok : i1
+    %ok3 = scalar.andi %f_ok, %t_pos : i1
+    %ok4 = scalar.andi %ok0, %ok1 : i1
+    %ok5 = scalar.andi %ok2, %ok3 : i1
+    %ok6 = scalar.andi %ok4, %ok5 : i1
+    %ok = scalar.andi %ok6, %t_max : i1
+    %ok32 = scalar.extui %ok : i1 to i32
+    %msg = buffer.constant utf8("invalid TAP2 header in prepare_request") : buffer
+    func.call @require(%ok32, %msg) : (i32, buffer)
+    scf.yield %ntok, %c1 : i32, i32
+  } else {
+    scf.yield %c0, %c0 : i32, i32
+  }
+  %payload_bytes = index.constant 16 : offset
+  %payload = buffer.alloca<private> align(8) %payload_bytes : buffer
+  %pv = buffer.view %payload[%origin] : buffer -> view<4xi32>
+  view.store %tap_tokens, %pv[0] : i32, view<4xi32>
+  view.store %tap_flags, %pv[1] : i32, view<4xi32>
+  view.store %c0, %pv[2] : i32, view<4xi32>
+  view.store %c0, %pv[3] : i32, view<4xi32>
+  %state_bytes = index.constant 12 : offset
+  %state = buffer.alloca<private> align(4) %state_bytes : buffer
+  %sv = buffer.view %state[%origin] : buffer -> view<3xi32>
+  view.store %c0, %sv[0] : i32, view<3xi32>
+  view.store %tap_tokens, %sv[1] : i32, view<3xi32>
+  view.store %tap_flags, %sv[2] : i32, view<3xi32>
+  func.return %state, %payload : buffer, buffer
+}
+
+func.def public @prepare_work(%model: buffer, %state: buffer) -> (buffer, i64, i64) {
+  %origin = index.constant 0 : offset
+  %sv = buffer.view %state[%origin] : buffer -> view<3xi32>
+  %stage = view.load %sv[0] : view<3xi32> -> i32
+  %tag = scalar.extui %stage : i32 to i64
+  %unit = scalar.constant 1 : i64
+  func.return %state, %unit, %tag : buffer, i64, i64
+}
+
+func.def public @prepare_batch(%model: buffer, %tags: buffer, %ranges: buffer, %packed: buffer) -> (buffer, buffer) {
+  %origin = index.constant 0 : offset
+  %work_length = index.constant 24 : offset
+  %payload = buffer.alloca<private> align(8) %work_length : buffer
+  %pv = buffer.view %payload[%origin] : buffer -> view<6xi32>
+  %first_work = buffer.view %packed[%origin] : buffer -> view<3xi32>
+  %stage = view.load %first_work[0] : view<3xi32> -> i32
+  %tok = view.load %first_work[1] : view<3xi32> -> i32
+  %c1 = scalar.constant 1 : i32
+  %c0 = scalar.constant 0 : i32
+  view.store %c1, %pv[0] : i32, view<6xi32>
+  view.store %stage, %pv[1] : i32, view<6xi32>
+  view.store %tok, %pv[2] : i32, view<6xi32>
+  view.store %c0, %pv[3] : i32, view<6xi32>
+  view.store %c0, %pv[4] : i32, view<6xi32>
+  view.store %c0, %pv[5] : i32, view<6xi32>
+  func.return %payload, %payload : buffer, buffer
+}
+
+func.def public @generate(%plan: buffer, %work: ptr<@HalBuffer>, %request: ptr<@HalBuffer>, %conditioning: ptr<@HalBuffer>, %stream: ptr<@HalBuffer>, %output: ptr<@HalBuffer>) {
+  %origin = index.constant 0 : offset
+  %pv = buffer.view %plan[%origin] : buffer -> view<6xi32>
+  %stage = view.load %pv[1] : view<6xi32> -> i32
+  %tok = view.load %pv[2] : view<6xi32> -> i32
+  %c0 = scalar.constant 0 : i32
+  %exec = func.call @execute_5(%stage, %work, %request, %conditioning, %stream, %output) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  %is_emit = scalar.cmpi ne, %stage, %c0 : i32
+  scf.if %is_emit {
+    %tok64 = scalar.extui %tok : i32 to i64
+    %row_bytes = scalar.constant 8192 : i64
+    %hdr_total = scalar.constant 80 : i64
+    %data_bytes = scalar.muli %tok64, %row_bytes : i64
+    %len = scalar.addi %hdr_total, %data_bytes : i64
+    %c0_64 = scalar.constant 0 : i64
+    %fb = func.call @feedback(%c0, %output, %c0_64, %len) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+  }
+  func.return
+}
+
+func.def public @complete(%model: buffer, %state: buffer, %plan: buffer, %ordinal: i64, %feedback: buffer) -> (i64, i64, i64, i32) {
+  %origin = index.constant 0 : offset
+  %sv = buffer.view %state[%origin] : buffer -> view<3xi32>
+  %stage = view.load %sv[0] : view<3xi32> -> i32
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %is_prefill = scalar.cmpi eq, %stage, %c0 : i32
+  %pos, %off, %cnt, %done = scf.if %is_prefill -> (i64, i64, i64, i32) {
+    view.store %c1, %sv[0] : i32, view<3xi32>
+    %z = scalar.constant 0 : i64
+    scf.yield %z, %z, %z, %c0 : i64, i64, i64, i32
+  } else {
+    %hdr = buffer.view %feedback[%origin] : buffer -> view<4xi32>
+    %pos32 = view.load %hdr[0] : view<4xi32> -> i32
+    %cnt32 = view.load %hdr[1] : view<4xi32> -> i32
+    %done32 = view.load %hdr[2] : view<4xi32> -> i32
+    %pos64 = scalar.extui %pos32 : i32 to i64
+    %cnt64 = scalar.extui %cnt32 : i32 to i64
+    %off64 = scalar.constant 16 : i64
+    scf.yield %pos64, %off64, %cnt64, %done32 : i64, i64, i64, i32
+  }
+  func.return %pos, %off, %cnt, %done : i64, i64, i64, i32
+}
