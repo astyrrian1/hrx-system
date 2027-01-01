@@ -33,6 +33,11 @@ enum {
   LOOM_SERVE_REALTIME_STAGE_FLOW = 2,
   LOOM_SERVE_REALTIME_STAGE_DECODE = 3,
   LOOM_SERVE_REALTIME_STAGE_COUNT = 4,
+  LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT = 69,
+  LOOM_SERVE_REALTIME_DRY_MAX_ENTRIES = 32,
+  LOOM_SERVE_REALTIME_DRY_LOOKBACK = 1024,
+  LOOM_SERVE_REALTIME_DRY_MAX_MATCH = 32,
+  LOOM_SERVE_REALTIME_DRY_HISTORY_CAP = 1057,
 };
 
 typedef struct loom_serve_realtime_session_t {
@@ -54,6 +59,8 @@ typedef struct loom_serve_realtime_session_t {
   int32_t prev_token;
   bool has_model;
   uint64_t rng_state;
+  int32_t dry_history[LOOM_SERVE_REALTIME_DRY_HISTORY_CAP];
+  uint32_t dry_len;
 } loom_serve_realtime_session_t;
 
 struct loom_serve_realtime_runtime_t {
@@ -861,6 +868,93 @@ static iree_status_t loom_serve_realtime_copy_buffer(
   return loom_runtime_execution_transfer(execution, 1, &op, out_signal);
 }
 
+static void loom_serve_realtime_dry_push(loom_serve_realtime_session_t* s,
+                                         int32_t token_id) {
+  const loom_serve_realtime_runtime_t* rt = s->runtime;
+  if (token_id < 0 || token_id == rt->spec.pad_token_id ||
+      token_id == rt->spec.eop_token_id) {
+    return;
+  }
+  if (s->dry_len >= LOOM_SERVE_REALTIME_DRY_HISTORY_CAP) {
+    memmove(s->dry_history, s->dry_history + 1,
+            (LOOM_SERVE_REALTIME_DRY_HISTORY_CAP - 1) * sizeof(int32_t));
+    s->dry_len = LOOM_SERVE_REALTIME_DRY_HISTORY_CAP - 1;
+  }
+  s->dry_history[s->dry_len++] = token_id;
+}
+
+// Fills step_cfg_f32[69] = {eop_bias, temperature, rng_u01, force_text,
+// dry_count, (token_id, penalty) * 32} matching Haru DryConfig(0.8, 1.75, 1).
+static void loom_serve_realtime_dry_fill_cfg(
+    const loom_serve_realtime_session_t* s, float eop_bias, float temperature,
+    float rng_u01, float force_text,
+    float cf[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT]) {
+  const loom_serve_realtime_runtime_t* rt = s->runtime;
+  memset(cf, 0, sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT);
+  cf[0] = eop_bias;
+  cf[1] = temperature;
+  cf[2] = rng_u01;
+  cf[3] = force_text;
+  if (s->dry_len < 2) return;
+
+  const uint32_t n = s->dry_len;
+  const int32_t last = s->dry_history[n - 1];
+  const uint32_t min_j = (n > 1u + LOOM_SERVE_REALTIME_DRY_LOOKBACK)
+                             ? (n - 1u - LOOM_SERVE_REALTIME_DRY_LOOKBACK)
+                             : 0u;
+  int32_t cand_tok[LOOM_SERVE_REALTIME_DRY_LOOKBACK];
+  uint8_t cand_len[LOOM_SERVE_REALTIME_DRY_LOOKBACK];
+  uint32_t cand_count = 0;
+
+  for (uint32_t j = n - 1; j-- > min_j;) {
+    if (s->dry_history[j] != last) continue;
+    uint32_t len = 1;
+    while (len < LOOM_SERVE_REALTIME_DRY_MAX_MATCH && len <= j &&
+           s->dry_history[j - len] == s->dry_history[n - 1 - len]) {
+      ++len;
+    }
+    const int32_t tok = s->dry_history[j + 1];
+    if (tok < 0 || tok == rt->spec.pad_token_id ||
+        tok == rt->spec.eop_token_id) {
+      continue;
+    }
+    uint32_t found = cand_count;
+    for (uint32_t c = 0; c < cand_count; ++c) {
+      if (cand_tok[c] == tok) {
+        found = c;
+        break;
+      }
+    }
+    if (found < cand_count) {
+      if (len > cand_len[found]) cand_len[found] = (uint8_t)len;
+    } else if (cand_count < LOOM_SERVE_REALTIME_DRY_LOOKBACK) {
+      cand_tok[cand_count] = tok;
+      cand_len[cand_count] = (uint8_t)len;
+      ++cand_count;
+    }
+  }
+
+  uint32_t out_n = 0;
+  while (out_n < LOOM_SERVE_REALTIME_DRY_MAX_ENTRIES && out_n < cand_count) {
+    uint32_t best = 0;
+    uint8_t best_len = 0;
+    for (uint32_t c = 0; c < cand_count; ++c) {
+      if (cand_len[c] > best_len) {
+        best_len = cand_len[c];
+        best = c;
+      }
+    }
+    if (best_len == 0) break;
+    float pen = 0.8f * powf(1.75f, (float)(best_len - 1u));
+    if (pen > 32.0f) pen = 32.0f;
+    cf[5u + out_n * 2u] = (float)cand_tok[best];
+    cf[6u + out_n * 2u] = pen;
+    cand_len[best] = 0;
+    ++out_n;
+  }
+  cf[4] = (float)out_n;
+}
+
 static float loom_serve_realtime_rand_u01(uint64_t* state) {
   if (*state == 0) *state = 0x9E3779B97F4A7C15ULL;
   uint64_t x = *state;
@@ -1121,8 +1215,10 @@ iree_status_t loom_serve_realtime_runtime_allocate(
                                               &rt->step_cfg_i32);
   }
   if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_alloc_buffer(rt->execution, 16, 256,
-                                              &rt->step_cfg_f32);
+    status = loom_serve_realtime_alloc_buffer(
+        rt->execution,
+        sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT, 256,
+        &rt->step_cfg_f32);
   }
   if (iree_status_is_ok(status)) {
     status = loom_serve_realtime_alloc_buffer(rt->execution, 16, 256,
@@ -1289,6 +1385,7 @@ static iree_status_t loom_serve_realtime_session_reset(
   s->frame_pos = 0;
   s->prev_token = rt->spec.pad_token_id;
   s->has_model = false;
+  s->dry_len = 0;
   s->rng_state =
       0x9E3779B97F4A7C15ULL * (rt->next_rng_seed++ | 1ULL);
 
@@ -1372,7 +1469,7 @@ static iree_status_t loom_serve_realtime_session_reset(
     }
 
     if (iree_status_is_ok(status) && prompt_count > 1) {
-      float cf_prefill[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float cf_prefill[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT] = {0};
       status = loom_serve_realtime_upload_buffer(
           rt->execution, rt->step_cfg_f32, cf_prefill, sizeof(cf_prefill),
           &signal);
@@ -1391,9 +1488,11 @@ static iree_status_t loom_serve_realtime_session_reset(
       if (iree_status_is_ok(status) && k + 1 == prompt_count) {
         const bool force_text =
             (prompt_tokens[k] == rt->spec.eop_token_id);
-        float cf_last[4] = {rt->spec.eop_bias, rt->spec.temperature,
-                            loom_serve_realtime_rand_u01(&s->rng_state),
-                            force_text ? 1.0f : 0.0f};
+        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+        loom_serve_realtime_dry_fill_cfg(
+            s, rt->spec.eop_bias, rt->spec.temperature,
+            loom_serve_realtime_rand_u01(&s->rng_state),
+            force_text ? 1.0f : 0.0f, cf_last);
         status = loom_serve_realtime_upload_buffer(
             rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
       }
@@ -1404,7 +1503,9 @@ static iree_status_t loom_serve_realtime_session_reset(
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),
-            loom_serve_realtime_bind(rt->step_cfg_f32, 16),
+            loom_serve_realtime_bind(
+                rt->step_cfg_f32,
+                sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
             loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
             loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
             loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
@@ -1474,6 +1575,7 @@ static iree_status_t loom_serve_realtime_session_reset(
   if (prompt_count > 0 && out_tok >= 0 &&
       (uint32_t)out_tok < rt->spec.vocab_size) {
     s->prev_token = out_tok;
+    loom_serve_realtime_dry_push(s, out_tok);
   }
   if (run_opening_flow) s->has_model = true;
   return iree_ok_status();
@@ -1582,8 +1684,10 @@ static iree_status_t loom_serve_realtime_session_step(
   const int q = 1 - p;
   int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u),
                    s->has_model ? 1 : 0, 1};
-  float cf[4] = {rt->spec.eop_bias, rt->spec.temperature,
-                 loom_serve_realtime_rand_u01(&s->rng_state), 0.0f};
+  float cf[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+  loom_serve_realtime_dry_fill_cfg(
+      s, rt->spec.eop_bias, rt->spec.temperature,
+      loom_serve_realtime_rand_u01(&s->rng_state), 0.0f, cf);
   float flow[4] = {rt->spec.flow_conditioning[0], rt->spec.flow_conditioning[1],
                    rt->spec.flow_conditioning[2], rt->spec.flow_conditioning[3]};
   for (uint32_t i = 0; i < rt->spec.latent_size; ++i) {
@@ -1630,7 +1734,9 @@ static iree_status_t loom_serve_realtime_session_step(
   };
   iree_hal_buffer_binding_t lm_bindings[17] = {
       loom_serve_realtime_bind(rt->step_cfg_i32, 16),
-      loom_serve_realtime_bind(rt->step_cfg_f32, 16),
+      loom_serve_realtime_bind(
+          rt->step_cfg_f32,
+          sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
       loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
       loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
       loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
@@ -1725,6 +1831,7 @@ static iree_status_t loom_serve_realtime_session_step(
     memset(pcm_out, 0, (size_t)rt->pcm_bytes);
     s->prev_token = rt->spec.pad_token_id;
     s->has_model = false;
+    s->dry_len = 0;
     out_result->token_id = rt->spec.pad_token_id;
     out_result->pad = true;
     out_result->eop = false;
@@ -1746,6 +1853,7 @@ static iree_status_t loom_serve_realtime_session_step(
   }
   s->prev_token = out_tok;
   s->has_model = true;
+  loom_serve_realtime_dry_push(s, out_tok);
   out_result->token_id = out_tok;
   out_result->pad = (out_tok == rt->spec.pad_token_id);
   out_result->eop = (out_tok == rt->spec.eop_token_id);
