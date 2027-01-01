@@ -97,6 +97,11 @@ struct loom_serve_realtime_runtime_t {
   // Optional owned HuggingFace tokenizer loaded from tokenizer.json.
   iree_tokenizer_t* tokenizer;
 
+  // Optional pre-encoded reference voice clip latents (host memory).
+  float* ref_latents;
+  uint32_t ref_frame_count;
+  uint32_t room_tone_index;
+
   // Derived byte extents validated at runtime allocation.
   uint64_t row_bytes;
   uint64_t pcm_bytes;
@@ -123,6 +128,7 @@ loom_serve_realtime_runtime_spec_t loom_serve_realtime_runtime_spec_default(
       .flow_conditioning = {0.0f, 0.0f, 0.0f, 1.0f},
       .temperature = 0.7f,
       .eop_bias = 0.0f,
+      .reference_max_seconds = 6.0f,
   };
 }
 
@@ -136,6 +142,7 @@ void loom_serve_realtime_resolved_config_views(
       .weights = iree_make_cstring_view(config->weights_buf),
       .safetensors = iree_make_cstring_view(config->safetensors_buf),
       .tokenizer = iree_make_cstring_view(config->tokenizer_buf),
+      .reference_wav = iree_make_cstring_view(config->reference_wav_buf),
   };
   *out_spec = (loom_serve_realtime_runtime_spec_t){
       .encode_symbol = iree_make_cstring_view(config->encode_sym_buf),
@@ -163,6 +170,7 @@ void loom_serve_realtime_resolved_config_views(
                             config->flow_conditioning[3]},
       .temperature = config->temperature,
       .eop_bias = config->eop_bias,
+      .reference_max_seconds = config->reference_max_seconds,
   };
 }
 
@@ -337,6 +345,13 @@ static iree_status_t loom_serve_realtime_options_visit(
                                          sizeof(cfg->tokenizer_buf),
                                          "tokenizer");
   }
+  if (iree_string_view_equal(key, IREE_SV("reference_wav"))) {
+    IREE_RETURN_IF_ERROR(loom_serve_realtime_unescape_field(
+        value, type, tmp, sizeof(tmp), "reference_wav", &decoded));
+    return loom_serve_realtime_join_path(
+        ctx->base, decoded, cfg->reference_wav_buf,
+        sizeof(cfg->reference_wav_buf), "reference_wav");
+  }
   if (iree_string_view_equal(key, IREE_SV("encode_symbol"))) {
     return loom_serve_realtime_unescape_field(
         value, type, cfg->encode_sym_buf, sizeof(cfg->encode_sym_buf),
@@ -475,6 +490,23 @@ static iree_status_t loom_serve_realtime_options_visit(
     cfg->temperature = (float)d;
     return iree_ok_status();
   }
+  if (iree_string_view_equal(key, IREE_SV("reference_max_seconds"))) {
+    if (type != IREE_JSON_VALUE_TYPE_NUMBER) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "realtime option 'reference_max_seconds' must be numeric");
+    }
+    double d = 0.0;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_realtime_parse_double(value, "reference_max_seconds", &d));
+    if (d <= 0.0) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "realtime option 'reference_max_seconds' must be > 0");
+    }
+    cfg->reference_max_seconds = (float)d;
+    return iree_ok_status();
+  }
   if (iree_string_view_equal(key, IREE_SV("eop_bias"))) {
     if (type != IREE_JSON_VALUE_TYPE_NUMBER) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -589,6 +621,7 @@ iree_status_t loom_serve_realtime_runtime_resolve_config(
          sizeof(out_config->flow_conditioning));
   out_config->temperature = def.temperature;
   out_config->eop_bias = def.eop_bias;
+  out_config->reference_max_seconds = def.reference_max_seconds;
 
   const iree_string_view_t base =
       sources ? sources->base_directory : iree_string_view_empty();
@@ -642,6 +675,147 @@ iree_status_t loom_serve_realtime_runtime_resolve_config(
   loom_serve_realtime_resolved_config_views(out_config, &paths, &spec);
   return loom_serve_realtime_validate_spec(&paths, &spec);
 }
+
+static uint16_t loom_serve_realtime_read_u16_le(const uint8_t* p) {
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t loom_serve_realtime_read_u32_le(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+         ((uint32_t)p[3] << 24);
+}
+
+// Loads a mono PCM16 or IEEE F32 RIFF/WAVE file into zero-padded frames of
+// |frame_samples| floats (up to |max_seconds|) and reports the quietest whole
+// frame index for room-tone conditioning.
+static iree_status_t loom_serve_realtime_load_wav_mono_f32(
+    iree_string_view_t path, uint32_t expected_sample_rate,
+    uint32_t frame_samples, float max_seconds, iree_allocator_t host_allocator,
+    float** out_samples, uint32_t* out_frame_count,
+    uint32_t* out_room_tone_index) {
+  *out_samples = NULL;
+  *out_frame_count = 0;
+  *out_room_tone_index = 0;
+  iree_io_file_contents_t* contents = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_io_file_contents_read(path, host_allocator, &contents));
+
+  const uint8_t* base = contents->const_buffer.data;
+  const uint64_t file_size = (uint64_t)contents->const_buffer.data_length;
+  iree_status_t status = iree_ok_status();
+  bool have_fmt = false;
+  bool have_data = false;
+  uint16_t audio_fmt = 0;
+  uint16_t channels = 0;
+  uint32_t sample_rate = 0;
+  uint16_t bits_per_sample = 0;
+  const uint8_t* pcm_data = NULL;
+  uint32_t pcm_bytes = 0;
+
+  if (file_size < 12 || memcmp(base, "RIFF", 4) != 0 ||
+      memcmp(base + 8, "WAVE", 4) != 0) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "reference_wav is not a RIFF/WAVE file");
+  } else {
+    uint64_t off = 12;
+    while (off + 8 <= file_size) {
+      const uint8_t* hdr = base + off;
+      const uint32_t sz = loom_serve_realtime_read_u32_le(hdr + 4);
+      off += 8;
+      if (off + sz > file_size) {
+        status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                  "reference_wav chunk exceeds file size");
+        break;
+      }
+      if (memcmp(hdr, "fmt ", 4) == 0 && sz >= 16) {
+        audio_fmt = loom_serve_realtime_read_u16_le(base + off);
+        channels = loom_serve_realtime_read_u16_le(base + off + 2);
+        sample_rate = loom_serve_realtime_read_u32_le(base + off + 4);
+        bits_per_sample = loom_serve_realtime_read_u16_le(base + off + 14);
+        have_fmt = true;
+      } else if (memcmp(hdr, "data", 4) == 0) {
+        pcm_data = base + off;
+        pcm_bytes = sz;
+        have_data = true;
+      }
+      off += (uint64_t)sz + (sz & 1u);
+    }
+  }
+
+  if (iree_status_is_ok(status)) {
+    const bool valid_pcm16 = (audio_fmt == 1 && bits_per_sample == 16);
+    const bool valid_f32 = (audio_fmt == 3 && bits_per_sample == 32);
+    if (!have_fmt || !have_data || channels != 1 ||
+        sample_rate != expected_sample_rate || (!valid_pcm16 && !valid_f32)) {
+      status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "reference_wav must be mono %u Hz PCM16 or F32 WAV",
+          expected_sample_rate);
+    }
+  }
+
+  if (iree_status_is_ok(status)) {
+    const uint32_t bytes_per_sample = bits_per_sample / 8u;
+    uint32_t total_samples = pcm_bytes / bytes_per_sample;
+    if (total_samples == 0) {
+      status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "reference_wav contains no audio samples");
+    } else {
+      uint32_t max_frames =
+          (uint32_t)((max_seconds * (float)expected_sample_rate) /
+                     (float)frame_samples);
+      if (max_frames == 0) max_frames = 1;
+      const uint32_t max_samples = max_frames * frame_samples;
+      if (total_samples > max_samples) total_samples = max_samples;
+      const uint32_t frames =
+          (total_samples + frame_samples - 1u) / frame_samples;
+      const uint64_t padded_samples = (uint64_t)frames * (uint64_t)frame_samples;
+      float* samples = NULL;
+      status = iree_allocator_malloc(
+          host_allocator, (iree_host_size_t)(padded_samples * sizeof(float)),
+          (void**)&samples);
+      if (iree_status_is_ok(status)) {
+        memset(samples, 0, (size_t)(padded_samples * sizeof(float)));
+        if (audio_fmt == 1) {
+          for (uint32_t i = 0; i < total_samples; ++i) {
+            const uint16_t raw =
+                loom_serve_realtime_read_u16_le(pcm_data + (size_t)i * 2u);
+            samples[i] = (float)((int16_t)raw) * (1.0f / 32768.0f);
+          }
+        } else {
+          for (uint32_t i = 0; i < total_samples; ++i) {
+            float v = 0.0f;
+            memcpy(&v, pcm_data + (size_t)i * 4u, sizeof(v));
+            samples[i] = isfinite(v) ? v : 0.0f;
+          }
+        }
+        const uint32_t whole_frames = total_samples / frame_samples;
+        uint32_t quiet_idx = 0;
+        double min_energy = 1e30;
+        for (uint32_t f = 0; f < whole_frames; ++f) {
+          double e = 0.0;
+          const float* fp = samples + (size_t)f * frame_samples;
+          for (uint32_t i = 0; i < frame_samples; ++i) {
+            e += (double)fp[i] * (double)fp[i];
+          }
+          if (e < min_energy) {
+            min_energy = e;
+            quiet_idx = f;
+          }
+        }
+        *out_samples = samples;
+        *out_frame_count = frames;
+        *out_room_tone_index = quiet_idx;
+      }
+    }
+  }
+
+  iree_io_file_contents_free(contents);
+  return status;
+}
+
+static void loom_serve_realtime_release_buf(
+    loom_runtime_execution_t* execution, iree_hal_buffer_t** buffer);
 
 static iree_status_t loom_serve_realtime_load_tokenizer_file(
     iree_string_view_t path, iree_allocator_t host_allocator,
@@ -1253,6 +1427,83 @@ iree_status_t loom_serve_realtime_runtime_allocate(
     }
   }
 
+  // Optional startup encoding of a mono reference voice clip into raw latents.
+  if (iree_status_is_ok(status) && paths->reference_wav.size > 0) {
+    float* ref_pcm = NULL;
+    uint32_t ref_frames = 0;
+    uint32_t room_tone_idx = 0;
+    status = loom_serve_realtime_load_wav_mono_f32(
+        paths->reference_wav, rt->spec.sample_rate, rt->spec.frame_samples,
+        rt->spec.reference_max_seconds, host_allocator, &ref_pcm, &ref_frames,
+        &room_tone_idx);
+    if (iree_status_is_ok(status)) {
+      status = iree_allocator_malloc(
+          host_allocator,
+          (iree_host_size_t)((uint64_t)ref_frames * rt->latent_bytes),
+          (void**)&rt->ref_latents);
+    }
+    iree_hal_buffer_t* pcm_tmp = NULL;
+    iree_hal_buffer_t* lat_tmp = NULL;
+    iree_hal_buffer_t* enc_tmp[2] = {NULL, NULL};
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_realtime_alloc_buffer(rt->execution, rt->pcm_bytes,
+                                                256, &pcm_tmp);
+    }
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_realtime_alloc_buffer(rt->execution, rt->latent_bytes,
+                                                256, &lat_tmp);
+    }
+    for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+      status = loom_serve_realtime_alloc_buffer(
+          rt->execution, rt->spec.enc_state_bytes, 256, &enc_tmp[i]);
+    }
+    uint64_t signal = 0;
+    for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+      status = loom_serve_realtime_fill_zero(
+          rt->execution, enc_tmp[i], rt->spec.enc_state_bytes, &signal);
+    }
+    for (uint32_t f = 0; f < ref_frames && iree_status_is_ok(status); ++f) {
+      const int ep = (int)(f & 1u);
+      const int eq = 1 - ep;
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, pcm_tmp,
+          ref_pcm + (size_t)f * rt->spec.frame_samples, rt->pcm_bytes, &signal);
+      if (iree_status_is_ok(status)) {
+        iree_hal_buffer_binding_t enc_bindings[5] = {
+            loom_serve_realtime_bind(pcm_tmp, rt->pcm_bytes),
+            loom_serve_realtime_bind(enc_tmp[ep], rt->spec.enc_state_bytes),
+            loom_serve_realtime_bind(enc_tmp[eq], rt->spec.enc_state_bytes),
+            loom_serve_realtime_bind(lat_tmp, rt->latent_bytes),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t enc_bt = {5, enc_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_ENCODE],
+            enc_bt, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_download_buffer(
+            rt->execution, lat_tmp,
+            rt->ref_latents + (size_t)f * rt->spec.latent_size,
+            rt->latent_bytes, &signal);
+      }
+    }
+    if (iree_status_is_ok(status) && signal != 0) {
+      status = loom_runtime_execution_wait(rt->execution, signal);
+    }
+    loom_serve_realtime_wait_work(rt->execution);
+    loom_serve_realtime_release_buf(rt->execution, &enc_tmp[0]);
+    loom_serve_realtime_release_buf(rt->execution, &enc_tmp[1]);
+    loom_serve_realtime_release_buf(rt->execution, &lat_tmp);
+    loom_serve_realtime_release_buf(rt->execution, &pcm_tmp);
+    loom_serve_realtime_wait_work(rt->execution);
+    iree_allocator_free(host_allocator, ref_pcm);
+    if (iree_status_is_ok(status)) {
+      rt->ref_frame_count = ref_frames;
+      rt->room_tone_index = room_tone_idx;
+    }
+  }
+
   if (!iree_status_is_ok(status)) {
     loom_serve_realtime_runtime_free(rt);
     return status;
@@ -1324,6 +1575,7 @@ void loom_serve_realtime_runtime_free(loom_serve_realtime_runtime_t* rt) {
     iree_io_file_contents_free(rt->safetensors_contents);
     rt->safetensors_contents = NULL;
   }
+  iree_allocator_free(rt->host_allocator, rt->ref_latents);
   iree_allocator_free(rt->host_allocator, rt->noise_scratch);
   iree_allocator_free(rt->host_allocator, rt);
 }
@@ -1367,11 +1619,14 @@ static iree_status_t loom_serve_realtime_session_reset(
     iree_host_size_t prompt_count) {
   loom_serve_realtime_session_t* s = session_data;
   loom_serve_realtime_runtime_t* rt = s->runtime;
-  if (prompt_count > rt->spec.context_capacity) {
+  if (prompt_count + (iree_host_size_t)rt->ref_frame_count >
+      rt->spec.context_capacity) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "prompt_tokens count %" PRIhsz
-                            " exceeds context_capacity %u",
-                            prompt_count, rt->spec.context_capacity);
+                            "prompt_tokens (%" PRIhsz
+                            ") + reference frames (%u) exceeds "
+                            "context_capacity %u",
+                            prompt_count, rt->ref_frame_count,
+                            rt->spec.context_capacity);
   }
   for (iree_host_size_t k = 0; k < prompt_count; ++k) {
     if (prompt_tokens[k] < 0 ||
@@ -1426,17 +1681,144 @@ static iree_status_t loom_serve_realtime_session_reset(
 
   int32_t out_tok = rt->spec.pad_token_id;
   bool run_opening_flow = false;
-  if (iree_status_is_ok(status) && prompt_tokens && prompt_count > 0) {
-    // Trailing [PAD] / [EOP] tokens form the audio grid and carry the codec's
-    // silence latent on both model and user channels.
+  const iree_host_size_t total_steps =
+      prompt_count + (iree_host_size_t)rt->ref_frame_count;
+  if (iree_status_is_ok(status) && total_steps > 0) {
+    // Split prompt_tokens into [card (text only)] + [grid (trailing PAD/EOP)].
     iree_host_size_t grid_start = prompt_count;
-    while (grid_start > 0 &&
+    while (prompt_tokens && grid_start > 0 &&
            (prompt_tokens[grid_start - 1] == rt->spec.pad_token_id ||
             prompt_tokens[grid_start - 1] == rt->spec.eop_token_id)) {
       --grid_start;
     }
-    if (grid_start < prompt_count) {
-      // Run 16 silent frames so causal conv1d reaches steady-state silence_latent.
+    const iree_host_size_t card_len = grid_start;
+    const iree_host_size_t grid_len = prompt_count - grid_start;
+    const uint32_t ref_len = rt->ref_frame_count;
+
+    if (total_steps > 1) {
+      float cf_prefill[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT] = {0};
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, rt->step_cfg_f32, cf_prefill, sizeof(cf_prefill),
+          &signal);
+    }
+
+    // 1. System card tokens (no audio on either channel).
+    for (iree_host_size_t k = 0; k < card_len && iree_status_is_ok(status);
+         ++k) {
+      const int p = (int)(s->frame_pos & 1u);
+      const int q = 1 - p;
+      const bool is_last = (k + 1 == card_len && ref_len == 0 && grid_len == 0);
+      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 0,
+                       0};
+      const uint8_t* tok_row =
+          rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
+      if (iree_status_is_ok(status) && is_last) {
+        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+        loom_serve_realtime_dry_fill_cfg(
+            s, rt->spec.eop_bias, rt->spec.temperature,
+            loom_serve_realtime_rand_u01(&s->rng_state), 0.0f, cf_last);
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        iree_hal_buffer_binding_t lm_bindings[17] = {
+            loom_serve_realtime_bind(rt->step_cfg_i32, 16),
+            loom_serve_realtime_bind(
+                rt->step_cfg_f32,
+                sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
+            loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
+            loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(rt->pad_embed, rt->row_bytes),
+            loom_serve_realtime_bind(rt->eop_embed, rt->row_bytes),
+            loom_serve_realtime_bind(s->gdn_state[p], rt->spec.gdn_state_bytes),
+            loom_serve_realtime_bind(s->gdn_state[q], rt->spec.gdn_state_bytes),
+            loom_serve_realtime_bind(s->gdn_conv[p], rt->spec.gdn_conv_bytes),
+            loom_serve_realtime_bind(s->gdn_conv[q], rt->spec.gdn_conv_bytes),
+            loom_serve_realtime_bind(s->k_cache, rt->spec.kv_cache_bytes),
+            loom_serve_realtime_bind(s->v_cache, rt->spec.kv_cache_bytes),
+            loom_serve_realtime_bind(s->hidden, rt->hidden_bytes),
+            loom_serve_realtime_bind(rt->output_token, 4),
+            loom_serve_realtime_bind(rt->output_stream_logits, 8),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t bt = {17, lm_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_LM], bt,
+            &signal);
+      }
+      if (iree_status_is_ok(status)) s->frame_pos++;
+    }
+
+    // 2. Reference voice frames on the model channel (PAD ... PAD EOP).
+    for (uint32_t r = 0; r < ref_len && iree_status_is_ok(status); ++r) {
+      const int p = (int)(s->frame_pos & 1u);
+      const int q = 1 - p;
+      const bool is_last = (r + 1 == ref_len && grid_len == 0);
+      const int32_t tok = (r + 1 == ref_len) ? rt->spec.eop_token_id
+                                             : rt->spec.pad_token_id;
+      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 1,
+                       0};
+      const uint8_t* tok_row =
+          rt->embed_table + (uint64_t)tok * rt->row_bytes;
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
+      if (iree_status_is_ok(status) && is_last) {
+        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+        loom_serve_realtime_dry_fill_cfg(
+            s, rt->spec.eop_bias, rt->spec.temperature,
+            loom_serve_realtime_rand_u01(&s->rng_state), 0.0f, cf_last);
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, s->model_latent,
+            rt->ref_latents + (size_t)r * rt->spec.latent_size,
+            rt->latent_bytes, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        iree_hal_buffer_binding_t lm_bindings[17] = {
+            loom_serve_realtime_bind(rt->step_cfg_i32, 16),
+            loom_serve_realtime_bind(
+                rt->step_cfg_f32,
+                sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
+            loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
+            loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(rt->pad_embed, rt->row_bytes),
+            loom_serve_realtime_bind(rt->eop_embed, rt->row_bytes),
+            loom_serve_realtime_bind(s->gdn_state[p], rt->spec.gdn_state_bytes),
+            loom_serve_realtime_bind(s->gdn_state[q], rt->spec.gdn_state_bytes),
+            loom_serve_realtime_bind(s->gdn_conv[p], rt->spec.gdn_conv_bytes),
+            loom_serve_realtime_bind(s->gdn_conv[q], rt->spec.gdn_conv_bytes),
+            loom_serve_realtime_bind(s->k_cache, rt->spec.kv_cache_bytes),
+            loom_serve_realtime_bind(s->v_cache, rt->spec.kv_cache_bytes),
+            loom_serve_realtime_bind(s->hidden, rt->hidden_bytes),
+            loom_serve_realtime_bind(rt->output_token, 4),
+            loom_serve_realtime_bind(rt->output_stream_logits, 8),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t bt = {17, lm_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_LM], bt,
+            &signal);
+      }
+      if (iree_status_is_ok(status)) s->frame_pos++;
+    }
+
+    // 3. Optional trailing [PAD, EOP] grid: room tone on model, silence on user.
+    if (iree_status_is_ok(status) && grid_len > 0) {
       status = loom_serve_realtime_fill_zero(rt->execution, s->pcm_in,
                                              rt->pcm_bytes, &signal);
       for (int sf = 0; sf < 16 && iree_status_is_ok(status); ++sf) {
@@ -1457,9 +1839,17 @@ static iree_status_t loom_serve_realtime_session_reset(
             enc_bt, &signal);
       }
       if (iree_status_is_ok(status)) {
-        status = loom_serve_realtime_copy_buffer(
-            rt->execution, s->user_latent, s->model_latent, rt->latent_bytes,
-            &signal);
+        if (ref_len > 0) {
+          status = loom_serve_realtime_upload_buffer(
+              rt->execution, s->model_latent,
+              rt->ref_latents +
+                  (size_t)rt->room_tone_index * rt->spec.latent_size,
+              rt->latent_bytes, &signal);
+        } else {
+          status = loom_serve_realtime_copy_buffer(
+              rt->execution, s->user_latent, s->model_latent, rt->latent_bytes,
+              &signal);
+        }
       }
       for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
         status = loom_serve_realtime_fill_zero(
@@ -1467,27 +1857,20 @@ static iree_status_t loom_serve_realtime_session_reset(
             &signal);
       }
     }
-
-    if (iree_status_is_ok(status) && prompt_count > 1) {
-      float cf_prefill[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT] = {0};
-      status = loom_serve_realtime_upload_buffer(
-          rt->execution, rt->step_cfg_f32, cf_prefill, sizeof(cf_prefill),
-          &signal);
-    }
-    for (iree_host_size_t k = 0; k < prompt_count && iree_status_is_ok(status);
-         ++k) {
+    for (iree_host_size_t g = 0; g < grid_len && iree_status_is_ok(status);
+         ++g) {
+      const iree_host_size_t k = grid_start + g;
       const int p = (int)(s->frame_pos & 1u);
       const int q = 1 - p;
-      const int has_audio = (k >= grid_start) ? 1 : 0;
-      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u),
-                       has_audio, has_audio};
+      const bool is_last = (g + 1 == grid_len);
+      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 1,
+                       1};
       const uint8_t* tok_row =
           rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
       status = loom_serve_realtime_upload_buffer(
           rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
-      if (iree_status_is_ok(status) && k + 1 == prompt_count) {
-        const bool force_text =
-            (prompt_tokens[k] == rt->spec.eop_token_id);
+      if (iree_status_is_ok(status) && is_last) {
+        const bool force_text = (prompt_tokens[k] == rt->spec.eop_token_id);
         float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
         loom_serve_realtime_dry_fill_cfg(
             s, rt->spec.eop_bias, rt->spec.temperature,
@@ -1529,6 +1912,7 @@ static iree_status_t loom_serve_realtime_session_reset(
       }
       if (iree_status_is_ok(status)) s->frame_pos++;
     }
+
     if (iree_status_is_ok(status)) {
       status = loom_serve_realtime_download_buffer(
           rt->execution, rt->output_token, &out_tok, sizeof(out_tok), &signal);
@@ -1572,7 +1956,7 @@ static iree_status_t loom_serve_realtime_session_reset(
     loom_serve_realtime_wait_work(rt->execution);
     return status;
   }
-  if (prompt_count > 0 && out_tok >= 0 &&
+  if (total_steps > 0 && out_tok >= 0 &&
       (uint32_t)out_tok < rt->spec.vocab_size) {
     s->prev_token = out_tok;
     loom_serve_realtime_dry_push(s, out_tok);

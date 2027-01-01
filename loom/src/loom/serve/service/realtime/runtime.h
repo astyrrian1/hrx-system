@@ -53,6 +53,7 @@ typedef struct loom_serve_realtime_runtime_spec_t {
   float flow_conditioning[4];
   float temperature;
   float eop_bias;
+  float reference_max_seconds;
 } loom_serve_realtime_runtime_spec_t;
 
 // Returns neutral default geometry (24 kHz, 3200 samples, 4 sessions, 8192
@@ -66,7 +67,8 @@ typedef struct loom_serve_realtime_runtime_paths_t {
   iree_string_view_t pack;
   iree_string_view_t weights;
   iree_string_view_t safetensors;
-  iree_string_view_t tokenizer;  // Optional HuggingFace tokenizer.json.
+  iree_string_view_t tokenizer;      // Optional HuggingFace tokenizer.json.
+  iree_string_view_t reference_wav;  // Optional mono reference voice WAV.
 } loom_serve_realtime_runtime_paths_t;
 
 // Value-safe storage for resolved realtime deployment config. Contains no
@@ -92,11 +94,13 @@ typedef struct loom_serve_realtime_resolved_config_t {
   float flow_conditioning[4];
   float temperature;
   float eop_bias;
+  float reference_max_seconds;
   char commands_buf[512];
   char pack_buf[512];
   char weights_buf[512];
   char safetensors_buf[512];
   char tokenizer_buf[512];
+  char reference_wav_buf[512];
   char encode_sym_buf[128];
   char lm_sym_buf[128];
   char flow_sym_buf[128];
