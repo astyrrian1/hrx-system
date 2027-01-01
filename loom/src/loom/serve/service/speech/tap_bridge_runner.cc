@@ -418,7 +418,7 @@ iree_status_t Run(int* out_exit_code) {
     dev_opts.driver = driver;
     dev_opts.uri = device_uri;
     dev_opts.name = IREE_SV("device");
-    dev_opts.completion_wait_flags = IREE_ASYNC_WAIT_FLAG_NONE;
+    dev_opts.completion_wait_flags = IREE_ASYNC_WAIT_FLAG_ACTIVE;
     status = loom_runtime_device_group_allocate(host, 1, &dev_opts, allocator,
                                                 &group);
   }
@@ -489,20 +489,62 @@ iree_status_t Run(int* out_exit_code) {
         host, loom_serve_speech_model_generator(speech_model), &ss_opts,
         nullptr, allocator, &speech_service);
   }
+  loom_serve_service_t speech_iface = {};
+  loom_serve_service_t text_iface = {};
   if (iree_status_is_ok(status)) {
+    speech_iface = loom_serve_speech_service_interface(speech_service);
+    speech_iface.runtime.vtable->set_observer(
+        speech_iface.runtime.self, {.wake = NoopWake, .user_data = nullptr});
+    fprintf(stderr, "[tap_bridge] loading built-in voices...\n");
     status = loom_serve_speech_voice_load_allocate(
         host, &speech_cfg.sources, speech_service,
         {.wake = NoopWake, .user_data = nullptr}, allocator, &voice_load);
   }
+  const Clock::time_point voice_load_start = Clock::now();
+  const Clock::time_point voice_load_deadline =
+      voice_load_start + std::chrono::seconds(30);
   while (iree_status_is_ok(status) && voice_load) {
+    if (Clock::now() >= voice_load_deadline) {
+      status = iree_make_status(
+          IREE_STATUS_DEADLINE_EXCEEDED,
+          "timed out after 30s waiting for speech voice_load to complete");
+      break;
+    }
+    status = iree_status_join(status, loom_runtime_device_group_advance(group));
     bool complete = false;
-    status = loom_serve_speech_voice_load_advance(voice_load, false, &complete);
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_speech_voice_load_advance(voice_load, false, &complete);
+    }
+    bool speech_progress = false;
+    if (iree_status_is_ok(status) && !complete) {
+      status = speech_iface.runtime.vtable->advance(
+          speech_iface.runtime.self, 0, &speech_progress);
+    }
     if (complete) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!speech_progress) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
   if (voice_load) {
+    if (!iree_status_is_ok(status)) {
+      bool cancel_done = false;
+      for (int i = 0; i < 500 && !cancel_done; ++i) {
+        iree_status_ignore(loom_runtime_device_group_advance(group));
+        iree_status_ignore(
+            loom_serve_speech_voice_load_advance(voice_load, true, &cancel_done));
+        if (!cancel_done) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    }
     loom_serve_speech_voice_load_free(voice_load);
     voice_load = nullptr;
+  }
+  if (iree_status_is_ok(status) && speech_service) {
+    speech_iface.runtime.vtable->set_observer(
+        speech_iface.runtime.self, {.wake = NoopWake, .user_data = nullptr});
+    fprintf(stderr, "[tap_bridge] built-in voices ready in %.1f ms\n",
+            MsSince(voice_load_start, Clock::now()));
   }
 
   // Load Thinker encode model on the exact same device & elastic pool.
@@ -546,13 +588,7 @@ iree_status_t Run(int* out_exit_code) {
                                             &text_model);
   }
 
-  loom_serve_service_t speech_iface = {};
-  loom_serve_service_t text_iface = {};
   if (iree_status_is_ok(status)) {
-    speech_iface = loom_serve_speech_service_interface(speech_service);
-    speech_iface.runtime.vtable->set_observer(
-        speech_iface.runtime.self, {.wake = NoopWake, .user_data = nullptr});
-
     bridge.speech_service = speech_service;
     const loom_serve_text_configuration_t* text_cfg =
         &thinker_cfg.text;
@@ -665,6 +701,8 @@ iree_status_t Run(int* out_exit_code) {
 
     while (iree_status_is_ok(status)) {
       bool progress = false;
+      status = iree_status_join(status, loom_runtime_device_group_advance(group));
+      if (!iree_status_is_ok(status)) break;
       if (auto* claim = loom_serve_http_server_take_request(server)) {
         text_iface.http.accept(text_iface.http.self, claim, 0);
         progress = true;
@@ -697,7 +735,9 @@ iree_status_t Run(int* out_exit_code) {
           progress = true;
         }
         if (loom_serve_speech_stream_is_complete(bridge.speech_stream)) {
-          speech_done_time = Clock::now();
+          if (speech_done_time == Clock::time_point{}) {
+            speech_done_time = Clock::now();
+          }
           if (http_done.load()) break;
         } else {
           iree_status_t st =
@@ -746,6 +786,7 @@ iree_status_t Run(int* out_exit_code) {
     auto iface = loom_serve_text_service_interface(text_service);
     for (int i = 0; i < 500; ++i) {
       bool progress = false;
+      status = iree_status_join(status, loom_runtime_device_group_advance(group));
       status = iree_status_join(
           status,
           iface.runtime.vtable->advance(
@@ -760,6 +801,7 @@ iree_status_t Run(int* out_exit_code) {
     auto iface = loom_serve_speech_service_interface(speech_service);
     for (int i = 0; i < 500; ++i) {
       bool progress = false;
+      status = iree_status_join(status, loom_runtime_device_group_advance(group));
       status = iree_status_join(
           status,
           iface.runtime.vtable->advance(
