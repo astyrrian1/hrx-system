@@ -88,6 +88,8 @@ struct loom_serve_realtime_runtime_t {
   iree_hal_buffer_t* noise_buffer;
   iree_hal_buffer_t* output_token;
   iree_hal_buffer_t* output_stream_logits;
+  iree_hal_buffer_t* silence_latent;
+  bool has_silence_latent;
   float* noise_scratch;
 
   // Read-only mapped safetensors file for host-side BF16 embedding lookup.
@@ -1546,6 +1548,7 @@ void loom_serve_realtime_runtime_free(loom_serve_realtime_runtime_t* rt) {
   iree_hal_buffer_release(rt->noise_buffer);
   iree_hal_buffer_release(rt->output_token);
   iree_hal_buffer_release(rt->output_stream_logits);
+  iree_hal_buffer_release(rt->silence_latent);
   // Drain only after all workspace buffer views have been released.
   if (rt->execution) {
     iree_status_ignore(loom_runtime_execution_drain(rt->execution));
@@ -1649,42 +1652,44 @@ static iree_status_t loom_serve_realtime_session_reset(
       0x9E3779B97F4A7C15ULL * (rt->next_rng_seed++ | 1ULL);
 
   uint64_t signal = 0;
-  iree_status_t status = iree_ok_status();
-  for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-    status = loom_serve_realtime_fill_zero(rt->execution, s->gdn_state[i],
-                                           rt->spec.gdn_state_bytes, &signal);
-    if (iree_status_is_ok(status)) {
-      status = loom_serve_realtime_fill_zero(rt->execution, s->gdn_conv[i],
-                                             rt->spec.gdn_conv_bytes, &signal);
-    }
-    if (iree_status_is_ok(status)) {
-      status = loom_serve_realtime_fill_zero(rt->execution, s->encoder_state[i],
-                                             rt->spec.enc_state_bytes, &signal);
-    }
-    if (iree_status_is_ok(status)) {
-      status = loom_serve_realtime_fill_zero(rt->execution, s->decoder_state[i],
-                                             rt->spec.dec_state_bytes, &signal);
-    }
+  static const uint32_t kZeroPattern = 0u;
+  const iree_hal_fill_region_t fill_regions[12] = {
+      {.row_length = rt->spec.gdn_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.gdn_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.gdn_conv_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.gdn_conv_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.enc_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.enc_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.dec_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.dec_state_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.kv_cache_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->spec.kv_cache_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->latent_bytes, .row_count = 1, .slice_count = 1},
+      {.row_length = rt->latent_bytes, .row_count = 1, .slice_count = 1},
+  };
+  iree_hal_buffer_t* const fill_targets[12] = {
+      s->gdn_state[0],     s->gdn_state[1],     s->gdn_conv[0],
+      s->gdn_conv[1],      s->encoder_state[0], s->encoder_state[1],
+      s->decoder_state[0], s->decoder_state[1], s->k_cache,
+      s->v_cache,          s->user_latent,      s->model_latent,
+  };
+  iree_hal_transfer_operation_t fill_ops[12];
+  for (int i = 0; i < 12; ++i) {
+    fill_ops[i] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_FILL,
+        .fill = {.target_buffer = fill_targets[i],
+                 .target_offset = 0,
+                 .region = &fill_regions[i],
+                 .pattern = &kZeroPattern,
+                 .pattern_length = sizeof(kZeroPattern)},
+    };
   }
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_fill_zero(rt->execution, s->k_cache,
-                                           rt->spec.kv_cache_bytes, &signal);
-  }
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_fill_zero(rt->execution, s->v_cache,
-                                           rt->spec.kv_cache_bytes, &signal);
-  }
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_fill_zero(rt->execution, s->user_latent,
-                                           rt->latent_bytes, &signal);
-  }
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_fill_zero(rt->execution, s->model_latent,
-                                           rt->latent_bytes, &signal);
-  }
+  iree_status_t status =
+      loom_runtime_execution_transfer(rt->execution, 12, fill_ops, &signal);
 
   int32_t out_tok = rt->spec.pad_token_id;
   bool run_opening_flow = false;
+  bool computed_silence_latent = false;
   const iree_host_size_t total_steps =
       prompt_count + (iree_host_size_t)rt->ref_frame_count;
   if (iree_status_is_ok(status) && total_steps > 0) {
@@ -1698,6 +1703,16 @@ static iree_status_t loom_serve_realtime_session_reset(
     const iree_host_size_t card_len = grid_start;
     const iree_host_size_t grid_len = prompt_count - grid_start;
     const uint32_t ref_len = rt->ref_frame_count;
+    const iree_hal_transfer_region_t ci_region = {
+        .row_length = 16, .row_count = 1, .slice_count = 1};
+    const iree_hal_transfer_region_t cf_region = {
+        .row_length = sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT,
+        .row_count = 1,
+        .slice_count = 1};
+    const iree_hal_transfer_region_t row_region = {
+        .row_length = rt->row_bytes, .row_count = 1, .slice_count = 1};
+    const iree_hal_transfer_region_t lat_region = {
+        .row_length = rt->latent_bytes, .row_count = 1, .slice_count = 1};
 
     if (total_steps > 1) {
       float cf_prefill[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT] = {0};
@@ -1707,6 +1722,11 @@ static iree_status_t loom_serve_realtime_session_reset(
     }
 
     // 1. System card tokens (no audio on either channel).
+    // Note: each step currently invokes STAGE_LM (haru_lm_step), which also
+    // runs lm_head (675 MB Q8-32) and unused audio_proj kernels on non-final
+    // tokens. Eliminating that requires a dedicated LM prefill / batched GEMM
+    // symbol from the model program; here we batch all per-step host updates
+    // into a single queue transfer submission.
     for (iree_host_size_t k = 0; k < card_len && iree_status_is_ok(status);
          ++k) {
       const int p = (int)(s->frame_pos & 1u);
@@ -1716,20 +1736,34 @@ static iree_status_t loom_serve_realtime_session_reset(
                        0};
       const uint8_t* tok_row =
           rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
-      status = loom_serve_realtime_upload_buffer(
-          rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
-      if (iree_status_is_ok(status) && is_last) {
-        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+      float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+      iree_hal_transfer_operation_t up_ops[3];
+      iree_host_size_t up_count = 0;
+      up_ops[up_count++] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+          .update = {.source_buffer = ci,
+                     .target_buffer = rt->step_cfg_i32,
+                     .region = &ci_region},
+      };
+      if (is_last) {
         loom_serve_realtime_dry_fill_cfg(
             s, rt->spec.eop_bias, rt->spec.temperature,
             loom_serve_realtime_rand_u01(&s->rng_state), 0.0f, cf_last);
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+        up_ops[up_count++] = (iree_hal_transfer_operation_t){
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+            .update = {.source_buffer = cf_last,
+                       .target_buffer = rt->step_cfg_f32,
+                       .region = &cf_region},
+        };
       }
-      if (iree_status_is_ok(status)) {
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
-      }
+      up_ops[up_count++] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+          .update = {.source_buffer = tok_row,
+                     .target_buffer = s->token_embed,
+                     .region = &row_region},
+      };
+      status = loom_runtime_execution_transfer(rt->execution, up_count, up_ops,
+                                               &signal);
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),
@@ -1761,43 +1795,52 @@ static iree_status_t loom_serve_realtime_session_reset(
     }
 
     // 2. Reference voice frames on the model channel (PAD ... PAD EOP).
+    // Bind pre-uploaded rt->pad_embed / rt->eop_embed directly instead of
+    // re-uploading 5120 B per reference frame, and batch remaining updates.
     for (uint32_t r = 0; r < ref_len && iree_status_is_ok(status); ++r) {
       const int p = (int)(s->frame_pos & 1u);
       const int q = 1 - p;
       const bool is_last = (r + 1 == ref_len && grid_len == 0);
-      const int32_t tok = (r + 1 == ref_len) ? rt->spec.eop_token_id
-                                             : rt->spec.pad_token_id;
+      iree_hal_buffer_t* tok_buf =
+          (r + 1 == ref_len) ? rt->eop_embed : rt->pad_embed;
       int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 1,
                        0};
-      const uint8_t* tok_row =
-          rt->embed_table + (uint64_t)tok * rt->row_bytes;
-      status = loom_serve_realtime_upload_buffer(
-          rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
-      if (iree_status_is_ok(status) && is_last) {
-        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+      float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+      iree_hal_transfer_operation_t up_ops[3];
+      iree_host_size_t up_count = 0;
+      up_ops[up_count++] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+          .update = {.source_buffer = ci,
+                     .target_buffer = rt->step_cfg_i32,
+                     .region = &ci_region},
+      };
+      if (is_last) {
         loom_serve_realtime_dry_fill_cfg(
             s, rt->spec.eop_bias, rt->spec.temperature,
             loom_serve_realtime_rand_u01(&s->rng_state), 0.0f, cf_last);
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+        up_ops[up_count++] = (iree_hal_transfer_operation_t){
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+            .update = {.source_buffer = cf_last,
+                       .target_buffer = rt->step_cfg_f32,
+                       .region = &cf_region},
+        };
       }
-      if (iree_status_is_ok(status)) {
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
-      }
-      if (iree_status_is_ok(status)) {
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, s->model_latent,
-            rt->ref_latents + (size_t)r * rt->spec.latent_size,
-            rt->latent_bytes, &signal);
-      }
+      up_ops[up_count++] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+          .update = {.source_buffer =
+                         rt->ref_latents + (size_t)r * rt->spec.latent_size,
+                     .target_buffer = s->model_latent,
+                     .region = &lat_region},
+      };
+      status = loom_runtime_execution_transfer(rt->execution, up_count, up_ops,
+                                               &signal);
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),
             loom_serve_realtime_bind(
                 rt->step_cfg_f32,
                 sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
-            loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
+            loom_serve_realtime_bind(tok_buf, rt->row_bytes),
             loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
             loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
             loom_serve_realtime_bind(rt->pad_embed, rt->row_bytes),
@@ -1822,25 +1865,51 @@ static iree_status_t loom_serve_realtime_session_reset(
     }
 
     // 3. Optional trailing [PAD, EOP] grid: room tone on model, silence on user.
+    // Cache the constant 16-frame silence_latent on device after the first
+    // grid_len > 0 reset so subsequent sessions skip all 16 encode dispatches.
     if (iree_status_is_ok(status) && grid_len > 0) {
-      status = loom_serve_realtime_fill_zero(rt->execution, s->pcm_in,
-                                             rt->pcm_bytes, &signal);
-      for (int sf = 0; sf < 16 && iree_status_is_ok(status); ++sf) {
-        const int ep = sf & 1;
-        const int eq = 1 - ep;
-        iree_hal_buffer_binding_t enc_bindings[5] = {
-            loom_serve_realtime_bind(s->pcm_in, rt->pcm_bytes),
-            loom_serve_realtime_bind(s->encoder_state[ep],
-                                     rt->spec.enc_state_bytes),
-            loom_serve_realtime_bind(s->encoder_state[eq],
-                                     rt->spec.enc_state_bytes),
-            loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
-            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
-        };
-        iree_hal_buffer_binding_table_t enc_bt = {5, enc_bindings};
-        status = loom_runtime_execution_execute(
-            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_ENCODE],
-            enc_bt, &signal);
+      if (!rt->has_silence_latent) {
+        if (!rt->silence_latent) {
+          status = loom_serve_realtime_alloc_buffer(
+              rt->execution, rt->latent_bytes, 256, &rt->silence_latent);
+        }
+        if (iree_status_is_ok(status)) {
+          status = loom_serve_realtime_fill_zero(rt->execution, s->pcm_in,
+                                                 rt->pcm_bytes, &signal);
+        }
+        for (int sf = 0; sf < 16 && iree_status_is_ok(status); ++sf) {
+          const int ep = sf & 1;
+          const int eq = 1 - ep;
+          iree_hal_buffer_binding_t enc_bindings[5] = {
+              loom_serve_realtime_bind(s->pcm_in, rt->pcm_bytes),
+              loom_serve_realtime_bind(s->encoder_state[ep],
+                                       rt->spec.enc_state_bytes),
+              loom_serve_realtime_bind(s->encoder_state[eq],
+                                       rt->spec.enc_state_bytes),
+              loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
+              loom_serve_realtime_bind(rt->transient_buffer,
+                                       rt->transient_bytes),
+          };
+          iree_hal_buffer_binding_table_t enc_bt = {5, enc_bindings};
+          status = loom_runtime_execution_execute(
+              rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_ENCODE],
+              enc_bt, &signal);
+        }
+        if (iree_status_is_ok(status)) {
+          status = loom_serve_realtime_copy_buffer(
+              rt->execution, s->user_latent, rt->silence_latent,
+              rt->latent_bytes, &signal);
+        }
+        for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+          status = loom_serve_realtime_fill_zero(
+              rt->execution, s->encoder_state[i], rt->spec.enc_state_bytes,
+              &signal);
+        }
+        if (iree_status_is_ok(status)) computed_silence_latent = true;
+      } else {
+        status = loom_serve_realtime_copy_buffer(
+            rt->execution, rt->silence_latent, s->user_latent, rt->latent_bytes,
+            &signal);
       }
       if (iree_status_is_ok(status)) {
         if (ref_len > 0) {
@@ -1855,11 +1924,6 @@ static iree_status_t loom_serve_realtime_session_reset(
               &signal);
         }
       }
-      for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-        status = loom_serve_realtime_fill_zero(
-            rt->execution, s->encoder_state[i], rt->spec.enc_state_bytes,
-            &signal);
-      }
     }
     for (iree_host_size_t g = 0; g < grid_len && iree_status_is_ok(status);
          ++g) {
@@ -1869,31 +1933,53 @@ static iree_status_t loom_serve_realtime_session_reset(
       const bool is_last = (g + 1 == grid_len);
       int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 1,
                        1};
-      const uint8_t* tok_row =
-          rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
-      status = loom_serve_realtime_upload_buffer(
-          rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
-      if (iree_status_is_ok(status) && is_last) {
+      iree_hal_buffer_t* tok_buf = s->token_embed;
+      if (prompt_tokens[k] == rt->spec.pad_token_id) {
+        tok_buf = rt->pad_embed;
+      } else if (prompt_tokens[k] == rt->spec.eop_token_id) {
+        tok_buf = rt->eop_embed;
+      }
+      float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
+      iree_hal_transfer_operation_t up_ops[3];
+      iree_host_size_t up_count = 0;
+      up_ops[up_count++] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+          .update = {.source_buffer = ci,
+                     .target_buffer = rt->step_cfg_i32,
+                     .region = &ci_region},
+      };
+      if (is_last) {
         const bool force_text = (prompt_tokens[k] == rt->spec.eop_token_id);
-        float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
         loom_serve_realtime_dry_fill_cfg(
             s, rt->spec.eop_bias, rt->spec.temperature,
             loom_serve_realtime_rand_u01(&s->rng_state),
             force_text ? 1.0f : 0.0f, cf_last);
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+        up_ops[up_count++] = (iree_hal_transfer_operation_t){
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+            .update = {.source_buffer = cf_last,
+                       .target_buffer = rt->step_cfg_f32,
+                       .region = &cf_region},
+        };
       }
-      if (iree_status_is_ok(status)) {
-        status = loom_serve_realtime_upload_buffer(
-            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
+      if (tok_buf == s->token_embed) {
+        const uint8_t* tok_row =
+            rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
+        up_ops[up_count++] = (iree_hal_transfer_operation_t){
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
+            .update = {.source_buffer = tok_row,
+                       .target_buffer = s->token_embed,
+                       .region = &row_region},
+        };
       }
+      status = loom_runtime_execution_transfer(rt->execution, up_count, up_ops,
+                                               &signal);
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),
             loom_serve_realtime_bind(
                 rt->step_cfg_f32,
                 sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT),
-            loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
+            loom_serve_realtime_bind(tok_buf, rt->row_bytes),
             loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
             loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
             loom_serve_realtime_bind(rt->pad_embed, rt->row_bytes),
@@ -1982,6 +2068,7 @@ static iree_status_t loom_serve_realtime_session_reset(
     s->prev_token = out_tok;
     loom_serve_realtime_dry_push(s, out_tok);
   }
+  if (computed_silence_latent) rt->has_silence_latent = true;
   if (run_opening_flow) s->has_model = true;
   return iree_ok_status();
 }

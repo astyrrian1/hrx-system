@@ -738,4 +738,121 @@ TEST(RealtimeServiceTest, TightSendCreditPreservesBinaryAndMetaOrdering) {
   iree_async_proactor_pool_release(pool);
 }
 
+TEST(RealtimeServiceTest,
+     PipelinedBargeInOrdersAckBeforeSilenceFrameUnderBackpressure) {
+  iree_async_proactor_pool_t* pool = nullptr;
+  IREE_ASSERT_OK(iree_async_proactor_pool_create(
+      1, nullptr, iree_async_proactor_pool_options_default(),
+      iree_allocator_system(), &pool));
+  loom_serve_http_server_options_t sopts =
+      loom_serve_http_server_options_default();
+  sopts.connection_capacity = 2;
+  loom_serve_http_server_t* server = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_server_allocate(
+      pool, &sopts, iree_allocator_system(), &server));
+  loom_serve_http_listener_options_t lopts =
+      loom_serve_http_listener_options_default();
+  lopts.address = IREE_SV("127.0.0.1:0");
+  // Force deferred flushing between consecutive frames to catch any ordering
+  // inversion between frame.meta, turn.interrupted, and the next binary frame.
+  lopts.send.max_send_operations = 1;
+  loom_serve_http_listener_t* listener = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_listener_allocate(
+      server, &lopts, iree_allocator_system(), &listener));
+  const auto* laddr = loom_serve_http_listener_address(listener);
+  uint16_t port =
+      ntohs(reinterpret_cast<const sockaddr_in*>(laddr->storage)->sin_port);
+
+  loom_serve_realtime_service_options_t ropts =
+      loom_serve_realtime_service_options_default();
+  ropts.name = IREE_SV("duplex-barge-order");
+  ropts.pad_token_id = 0;
+  loom_serve_realtime_service_t* rt = nullptr;
+  IREE_ASSERT_OK(loom_serve_realtime_service_allocate(
+      &ropts, iree_allocator_system(), &rt));
+  loom_serve_service_t iface = loom_serve_realtime_service_interface(rt);
+
+  int fd = ConnectLoopback(port);
+  ASSERT_GE(fd, 0);
+  static constexpr char kReq[] =
+      "GET /v1/realtime HTTP/1.1\r\n"
+      "Host: localhost\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Protocol: loom.realtime.v1\r\n\r\n";
+  SendAll(fd, kReq, sizeof(kReq) - 1);
+  loom_serve_http_claim_t* claim = nullptr;
+  for (int i = 0; i < 200 && !claim; ++i) {
+    claim = loom_serve_http_server_take_request(server);
+    if (!claim) usleep(1000);
+  }
+  ASSERT_NE(claim, nullptr);
+  iface.http.accept(iface.http.self, claim, 0);
+  std::string resp;
+  while (resp.find("\r\n\r\n") == std::string::npos) {
+    char buf[256];
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    ASSERT_GT(n, 0);
+    resp.append(buf, static_cast<size_t>(n));
+  }
+  EXPECT_NE(resp.find("101"), std::string::npos);
+
+  auto pump_many = [&]() {
+    for (int i = 0; i < 50; ++i) {
+      bool progress = false;
+      IREE_ASSERT_OK(
+          iface.runtime.vtable->advance(iface.runtime.self, 0, &progress));
+      usleep(1000);
+    }
+  };
+
+  const char* start_msg = "{\"type\":\"session.start\"}";
+  SendMaskedFrame(fd, 1, start_msg, strlen(start_msg));
+  pump_many();
+  auto [r_op, r_p] = RecvServerFrame(fd);
+  EXPECT_EQ(r_op, 1);
+  EXPECT_NE(r_p.find("\"session.ready\""), std::string::npos);
+
+  // Pipeline audio #0 -> session.barge_in -> audio #1 back-to-back.
+  std::vector<float> pcm(3200, 0.2f);
+  const char* bi_msg = "{\"type\":\"session.barge_in\"}";
+  SendMaskedFrame(fd, 2, pcm.data(), pcm.size() * sizeof(float));
+  SendMaskedFrame(fd, 1, bi_msg, strlen(bi_msg));
+  SendMaskedFrame(fd, 2, pcm.data(), pcm.size() * sizeof(float));
+
+  pump_many();
+  auto [b0_op, b0_p] = RecvServerFrame(fd);
+  EXPECT_EQ(b0_op, 2);
+  EXPECT_EQ(b0_p.size(), 12800u);
+  pump_many();
+  auto [m0_op, m0_p] = RecvServerFrame(fd);
+  EXPECT_EQ(m0_op, 1);
+  EXPECT_NE(m0_p.find("\"frame.meta\""), std::string::npos);
+  EXPECT_NE(m0_p.find("\"frame_index\":0"), std::string::npos);
+  // turn.interrupted text ack MUST precede the subsequent silence binary frame.
+  pump_many();
+  auto [bi_op, bi_p] = RecvServerFrame(fd);
+  EXPECT_EQ(bi_op, 1);
+  EXPECT_NE(bi_p.find("\"turn.interrupted\""), std::string::npos);
+  pump_many();
+  auto [b1_op, b1_p] = RecvServerFrame(fd);
+  EXPECT_EQ(b1_op, 2);
+  EXPECT_EQ(b1_p.size(), 12800u);
+  pump_many();
+  auto [m1_op, m1_p] = RecvServerFrame(fd);
+  EXPECT_EQ(m1_op, 1);
+  EXPECT_NE(m1_p.find("\"frame.meta\""), std::string::npos);
+  EXPECT_NE(m1_p.find("\"frame_index\":1"), std::string::npos);
+  EXPECT_NE(m1_p.find("\"pad\":true"), std::string::npos);
+  EXPECT_NE(m1_p.find("\"out_rms\":0.000000"), std::string::npos);
+
+  close(fd);
+  loom_serve_realtime_service_free(rt);
+  IREE_EXPECT_OK(loom_serve_http_listener_free(listener));
+  loom_serve_http_server_free(server);
+  iree_async_proactor_pool_release(pool);
+}
+
 }  // namespace
