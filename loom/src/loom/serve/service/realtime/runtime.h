@@ -51,6 +51,8 @@ typedef struct loom_serve_realtime_runtime_spec_t {
   uint64_t enc_state_bytes;
   uint64_t dec_state_bytes;
   float flow_conditioning[4];
+  float temperature;
+  float eop_bias;
 } loom_serve_realtime_runtime_spec_t;
 
 // Returns neutral default geometry (24 kHz, 3200 samples, 4 sessions, 8192
@@ -88,6 +90,8 @@ typedef struct loom_serve_realtime_resolved_config_t {
   uint64_t enc_state_bytes;
   uint64_t dec_state_bytes;
   float flow_conditioning[4];
+  float temperature;
+  float eop_bias;
   char commands_buf[512];
   char pack_buf[512];
   char weights_buf[512];

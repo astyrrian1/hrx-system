@@ -114,6 +114,8 @@ loom_serve_realtime_runtime_spec_t loom_serve_realtime_runtime_spec_default(
       .pad_token_id = -1,
       .eop_token_id = -1,
       .flow_conditioning = {0.0f, 0.0f, 0.0f, 1.0f},
+      .temperature = 0.7f,
+      .eop_bias = 0.0f,
   };
 }
 
@@ -152,6 +154,8 @@ void loom_serve_realtime_resolved_config_views(
                             config->flow_conditioning[1],
                             config->flow_conditioning[2],
                             config->flow_conditioning[3]},
+      .temperature = config->temperature,
+      .eop_bias = config->eop_bias,
   };
 }
 
@@ -449,6 +453,32 @@ static iree_status_t loom_serve_realtime_options_visit(
     cfg->flow_conditioning[3] = (float)d;
     return iree_ok_status();
   }
+  if (iree_string_view_equal(key, IREE_SV("temperature"))) {
+    if (type != IREE_JSON_VALUE_TYPE_NUMBER) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "realtime option 'temperature' must be numeric");
+    }
+    double d = 0.0;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_realtime_parse_double(value, "temperature", &d));
+    if (d < 0.0) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "realtime option 'temperature' must be >= 0");
+    }
+    cfg->temperature = (float)d;
+    return iree_ok_status();
+  }
+  if (iree_string_view_equal(key, IREE_SV("eop_bias"))) {
+    if (type != IREE_JSON_VALUE_TYPE_NUMBER) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "realtime option 'eop_bias' must be numeric");
+    }
+    double d = 0.0;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_realtime_parse_double(value, "eop_bias", &d));
+    cfg->eop_bias = (float)d;
+    return iree_ok_status();
+  }
   if (iree_string_view_equal(key, IREE_SV("flow_conditioning"))) {
     if (type != IREE_JSON_VALUE_TYPE_ARRAY) {
       return iree_make_status(
@@ -550,6 +580,8 @@ iree_status_t loom_serve_realtime_runtime_resolve_config(
   out_config->eop_token_id = def.eop_token_id;
   memcpy(out_config->flow_conditioning, def.flow_conditioning,
          sizeof(out_config->flow_conditioning));
+  out_config->temperature = def.temperature;
+  out_config->eop_bias = def.eop_bias;
 
   const iree_string_view_t base =
       sources ? sources->base_directory : iree_string_view_empty();
@@ -813,6 +845,33 @@ static iree_status_t loom_serve_realtime_fill_zero(
   return loom_runtime_execution_transfer(execution, 1, &op, out_signal);
 }
 
+static iree_status_t loom_serve_realtime_copy_buffer(
+    loom_runtime_execution_t* execution, iree_hal_buffer_t* src_buffer,
+    iree_hal_buffer_t* dst_buffer, uint64_t bytes, uint64_t* out_signal) {
+  iree_hal_transfer_region_t region = {
+      .row_length = bytes, .row_count = 1, .slice_count = 1};
+  iree_hal_transfer_operation_t op = {
+      .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
+      .copy = {.source_buffer = src_buffer,
+               .source_offset = 0,
+               .target_buffer = dst_buffer,
+               .target_offset = 0,
+               .region = &region},
+  };
+  return loom_runtime_execution_transfer(execution, 1, &op, out_signal);
+}
+
+static float loom_serve_realtime_rand_u01(uint64_t* state) {
+  if (*state == 0) *state = 0x9E3779B97F4A7C15ULL;
+  uint64_t x = *state;
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  *state = x;
+  return (float)((double)((x * 2685821657736338717ULL) >> 11) *
+                 (1.0 / 9007199254740992.0));
+}
+
 static float loom_serve_realtime_rand_normal(uint64_t* state) {
   if (*state == 0) *state = 0x9E3779B97F4A7C15ULL;
   uint64_t x = *state;
@@ -1062,7 +1121,7 @@ iree_status_t loom_serve_realtime_runtime_allocate(
                                               &rt->step_cfg_i32);
   }
   if (iree_status_is_ok(status)) {
-    status = loom_serve_realtime_alloc_buffer(rt->execution, 4, 256,
+    status = loom_serve_realtime_alloc_buffer(rt->execution, 16, 256,
                                               &rt->step_cfg_f32);
   }
   if (iree_status_is_ok(status)) {
@@ -1269,21 +1328,75 @@ static iree_status_t loom_serve_realtime_session_reset(
   }
 
   int32_t out_tok = rt->spec.pad_token_id;
+  bool run_opening_flow = false;
   if (iree_status_is_ok(status) && prompt_tokens && prompt_count > 0) {
-    float cf[1] = {0.0f};
-    status = loom_serve_realtime_upload_buffer(rt->execution, rt->step_cfg_f32,
-                                               cf, sizeof(cf), &signal);
+    // Trailing [PAD] / [EOP] tokens form the audio grid and carry the codec's
+    // silence latent on both model and user channels.
+    iree_host_size_t grid_start = prompt_count;
+    while (grid_start > 0 &&
+           (prompt_tokens[grid_start - 1] == rt->spec.pad_token_id ||
+            prompt_tokens[grid_start - 1] == rt->spec.eop_token_id)) {
+      --grid_start;
+    }
+    if (grid_start < prompt_count) {
+      // Run 16 silent frames so causal conv1d reaches steady-state silence_latent.
+      status = loom_serve_realtime_fill_zero(rt->execution, s->pcm_in,
+                                             rt->pcm_bytes, &signal);
+      for (int sf = 0; sf < 16 && iree_status_is_ok(status); ++sf) {
+        const int ep = sf & 1;
+        const int eq = 1 - ep;
+        iree_hal_buffer_binding_t enc_bindings[5] = {
+            loom_serve_realtime_bind(s->pcm_in, rt->pcm_bytes),
+            loom_serve_realtime_bind(s->encoder_state[ep],
+                                     rt->spec.enc_state_bytes),
+            loom_serve_realtime_bind(s->encoder_state[eq],
+                                     rt->spec.enc_state_bytes),
+            loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t enc_bt = {5, enc_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_ENCODE],
+            enc_bt, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_copy_buffer(
+            rt->execution, s->user_latent, s->model_latent, rt->latent_bytes,
+            &signal);
+      }
+      for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+        status = loom_serve_realtime_fill_zero(
+            rt->execution, s->encoder_state[i], rt->spec.enc_state_bytes,
+            &signal);
+      }
+    }
+
+    if (iree_status_is_ok(status) && prompt_count > 1) {
+      float cf_prefill[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, rt->step_cfg_f32, cf_prefill, sizeof(cf_prefill),
+          &signal);
+    }
     for (iree_host_size_t k = 0; k < prompt_count && iree_status_is_ok(status);
          ++k) {
       const int p = (int)(s->frame_pos & 1u);
       const int q = 1 - p;
-      // Text-only prompt prefill: both model and user audio projections off.
-      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u), 0,
-                       0};
+      const int has_audio = (k >= grid_start) ? 1 : 0;
+      int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u),
+                       has_audio, has_audio};
       const uint8_t* tok_row =
           rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
       status = loom_serve_realtime_upload_buffer(
           rt->execution, rt->step_cfg_i32, ci, sizeof(ci), &signal);
+      if (iree_status_is_ok(status) && k + 1 == prompt_count) {
+        const bool force_text =
+            (prompt_tokens[k] == rt->spec.eop_token_id);
+        float cf_last[4] = {rt->spec.eop_bias, rt->spec.temperature,
+                            loom_serve_realtime_rand_u01(&s->rng_state),
+                            force_text ? 1.0f : 0.0f};
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, rt->step_cfg_f32, cf_last, sizeof(cf_last), &signal);
+      }
       if (iree_status_is_ok(status)) {
         status = loom_serve_realtime_upload_buffer(
             rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
@@ -1291,7 +1404,7 @@ static iree_status_t loom_serve_realtime_session_reset(
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),
-            loom_serve_realtime_bind(rt->step_cfg_f32, 4),
+            loom_serve_realtime_bind(rt->step_cfg_f32, 16),
             loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
             loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
             loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
@@ -1319,6 +1432,37 @@ static iree_status_t loom_serve_realtime_session_reset(
       status = loom_serve_realtime_download_buffer(
           rt->execution, rt->output_token, &out_tok, sizeof(out_tok), &signal);
     }
+    if (iree_status_is_ok(status)) {
+      float flow[4] = {rt->spec.flow_conditioning[0],
+                       rt->spec.flow_conditioning[1],
+                       rt->spec.flow_conditioning[2],
+                       rt->spec.flow_conditioning[3]};
+      for (uint32_t i = 0; i < rt->spec.latent_size; ++i) {
+        rt->noise_scratch[i] = loom_serve_realtime_rand_normal(&s->rng_state);
+      }
+      status = loom_serve_realtime_upload_buffer(
+          rt->execution, rt->flow_cfg, flow, sizeof(flow), &signal);
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, rt->noise_buffer, rt->noise_scratch,
+            rt->latent_bytes, &signal);
+      }
+      if (iree_status_is_ok(status)) {
+        iree_hal_buffer_binding_t flow_bindings[6] = {
+            loom_serve_realtime_bind(rt->flow_cfg, 16),
+            loom_serve_realtime_bind(s->hidden, rt->hidden_bytes),
+            loom_serve_realtime_bind(rt->noise_buffer, rt->latent_bytes),
+            loom_serve_realtime_bind(s->next_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
+            loom_serve_realtime_bind(rt->transient_buffer, rt->transient_bytes),
+        };
+        iree_hal_buffer_binding_table_t flow_bt = {6, flow_bindings};
+        status = loom_runtime_execution_execute(
+            rt->execution, rt->commands[LOOM_SERVE_REALTIME_STAGE_FLOW],
+            flow_bt, &signal);
+      }
+      if (iree_status_is_ok(status)) run_opening_flow = true;
+    }
   }
   if (iree_status_is_ok(status) && signal != 0) {
     status = loom_runtime_execution_wait(rt->execution, signal);
@@ -1331,6 +1475,7 @@ static iree_status_t loom_serve_realtime_session_reset(
       (uint32_t)out_tok < rt->spec.vocab_size) {
     s->prev_token = out_tok;
   }
+  if (run_opening_flow) s->has_model = true;
   return iree_ok_status();
 }
 
@@ -1437,7 +1582,8 @@ static iree_status_t loom_serve_realtime_session_step(
   const int q = 1 - p;
   int32_t ci[4] = {(int32_t)s->frame_pos, (int32_t)(s->frame_pos + 1u),
                    s->has_model ? 1 : 0, 1};
-  float cf[1] = {0.0f};
+  float cf[4] = {rt->spec.eop_bias, rt->spec.temperature,
+                 loom_serve_realtime_rand_u01(&s->rng_state), 0.0f};
   float flow[4] = {rt->spec.flow_conditioning[0], rt->spec.flow_conditioning[1],
                    rt->spec.flow_conditioning[2], rt->spec.flow_conditioning[3]};
   for (uint32_t i = 0; i < rt->spec.latent_size; ++i) {
@@ -1484,7 +1630,7 @@ static iree_status_t loom_serve_realtime_session_step(
   };
   iree_hal_buffer_binding_t lm_bindings[17] = {
       loom_serve_realtime_bind(rt->step_cfg_i32, 16),
-      loom_serve_realtime_bind(rt->step_cfg_f32, 4),
+      loom_serve_realtime_bind(rt->step_cfg_f32, 16),
       loom_serve_realtime_bind(s->token_embed, rt->row_bytes),
       loom_serve_realtime_bind(s->model_latent, rt->latent_bytes),
       loom_serve_realtime_bind(s->user_latent, rt->latent_bytes),
