@@ -97,7 +97,10 @@ IREE_FLAG(int64_t, memory_bytes, 42949672960ll,
           "Elastic pool physical backing budget in bytes (default 40 GiB).");
 IREE_FLAG(int32_t, workers, 8, "Host task executor worker count.");
 IREE_FLAG(string, text, "Hello, someone is at the front door.",
-          "Input prompt text to encode and synthesize.");
+          "Input text to synthesize in Speech Talker.");
+IREE_FLAG(string, thinker_prompt, "",
+          "Optional distinct prompt encoded by Thinker encode-tap24 "
+          "(defaults to --text when empty).");
 IREE_FLAG(string, voice, "chelsie", "Speech voice ID.");
 IREE_FLAG(int64_t, seed, 0, "Optional synthesis RNG seed.");
 IREE_FLAG(float, speed, 1.0f, "Synthesis speed in [0.25, 4.0].");
@@ -631,12 +634,16 @@ iree_status_t Run(int* out_exit_code) {
       const iree_tokenizer_token_output_t out =
           iree_tokenizer_make_token_output(token_ids.data(), nullptr, nullptr,
                                            token_ids.size());
+      const char* thinker_input =
+          FLAG_thinker_prompt[0] ? FLAG_thinker_prompt : FLAG_text;
       status = iree_tokenizer_encode(
-          tokenizer, iree_make_cstring_view(FLAG_text),
+          tokenizer, iree_make_cstring_view(thinker_input),
           IREE_TOKENIZER_ENCODE_FLAG_NONE, out, allocator, &token_count);
       if (iree_status_is_ok(status)) {
         token_ids.resize(token_count);
-        fprintf(stderr, "[tap_bridge] tokenized %zu tokens\n", token_count);
+        fprintf(stderr,
+                "[tap_bridge] tokenized %zu thinker tokens (distinct=%s)\n",
+                token_count, FLAG_thinker_prompt[0] ? "true" : "false");
       }
     }
   }
@@ -868,7 +875,10 @@ iree_status_t Run(int* out_exit_code) {
          << "  \"channels\": " << channels << ",\n"
          << "  \"sample_count\": " << audio_samples.size() << ",\n"
          << "  \"voice\": \"" << JsonEscape(FLAG_voice) << "\",\n"
-         << "  \"text\": \"" << JsonEscape(FLAG_text) << "\"\n"
+         << "  \"text\": \"" << JsonEscape(FLAG_text) << "\",\n"
+         << "  \"thinker_prompt\": \""
+         << JsonEscape(FLAG_thinker_prompt[0] ? FLAG_thinker_prompt : FLAG_text)
+         << "\"\n"
          << "}\n";
     std::ofstream jf(FLAG_out_json);
     if (!jf.good()) {
