@@ -25,6 +25,7 @@ TEST(ServiceKindTest, DeclarationAndDiscoveryShareCanonicalRoles) {
       {LOOM_SERVICE_KIND_RECOGNITION, "recognition"},
       {LOOM_SERVICE_KIND_ACTIVITY, "activity"},
       {LOOM_SERVICE_KIND_SEQUENCE, "sequence"},
+      {LOOM_SERVICE_KIND_REALTIME, "realtime"},
   };
   for (const auto& row : cases) {
     SCOPED_TRACE(row.name);

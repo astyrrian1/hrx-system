@@ -470,7 +470,8 @@ static iree_status_t loom_serve_model_configuration_definition_parse(
                                       (1u << LOOM_SERVICE_KIND_DECISION) |
                                       (1u << LOOM_SERVICE_KIND_SPEECH) |
                                       (1u << LOOM_SERVICE_KIND_RECOGNITION) |
-                                      (1u << LOOM_SERVICE_KIND_ACTIVITY)},
+                                      (1u << LOOM_SERVICE_KIND_ACTIVITY) |
+                                      (1u << LOOM_SERVICE_KIND_REALTIME)},
       [DEFINITION_OPTIONS] = {"options", IREE_JSON_VALUE_TYPE_OBJECT},
       [DEFINITION_SOURCES] = {"sources", IREE_JSON_VALUE_TYPE_ARRAY},
       [DEFINITION_SESSION_CACHE_CAPACITY] = {"session_cache_capacity",

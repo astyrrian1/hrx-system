@@ -24,6 +24,7 @@ TEST(ServiceEndpointTest, PrimaryRoutesPreserveSemanticRoles) {
       {LOOM_SERVICE_KIND_RECOGNITION, "/v1/audio/transcriptions"},
       {LOOM_SERVICE_KIND_ACTIVITY, nullptr},
       {LOOM_SERVICE_KIND_SEQUENCE, "/v1/sequences"},
+      {LOOM_SERVICE_KIND_REALTIME, "/v1/realtime"},
   };
   for (const auto& row : cases) {
     SCOPED_TRACE(static_cast<int>(row.kind));

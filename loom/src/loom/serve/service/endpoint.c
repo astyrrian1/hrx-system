@@ -14,6 +14,7 @@ static const iree_string_view_t loom_serve_service_endpoints[] = {
     [LOOM_SERVICE_KIND_RECOGNITION] = IREE_SVL("/v1/audio/transcriptions"),
     [LOOM_SERVICE_KIND_ACTIVITY] = {0},
     [LOOM_SERVICE_KIND_SEQUENCE] = IREE_SVL("/v1/sequences"),
+    [LOOM_SERVICE_KIND_REALTIME] = IREE_SVL("/v1/realtime"),
 };
 
 static const iree_string_view_t loom_serve_completion_endpoint =
@@ -28,7 +29,8 @@ bool loom_serve_service_path_requires_json(iree_string_view_t path) {
        ++i) {
     const iree_string_view_t primary = loom_serve_service_endpoints[i];
     if (primary.size && iree_string_view_equal(path, primary)) {
-      return i != LOOM_SERVICE_KIND_RECOGNITION;
+      return i != LOOM_SERVICE_KIND_RECOGNITION &&
+             i != LOOM_SERVICE_KIND_REALTIME;
     }
   }
   return iree_string_view_equal(path, loom_serve_completion_endpoint) ||

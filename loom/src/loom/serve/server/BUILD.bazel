@@ -467,6 +467,8 @@ loom_cc_library(
         "//loom/src/loom/serve/service/image:http",
         "//loom/src/loom/serve/service/image:model",
         "//loom/src/loom/serve/service/image:service",
+        "//loom/src/loom/serve/service/realtime:runtime",
+        "//loom/src/loom/serve/service/realtime:service",
         "//loom/src/loom/serve/service/recognition:http",
         "//loom/src/loom/serve/service/recognition:model",
         "//loom/src/loom/serve/service/recognition:service",

@@ -7,6 +7,8 @@
 #include "loom/serve/server/configuration.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <string>
 #include <utility>
 
@@ -1058,6 +1060,75 @@ TEST_F(ConfigurationTest,
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(model_.sources.values, nullptr);
   }
+}
+
+TEST(ModelConfigurationTest, RealtimeModelCardLoadsPresetOptions) {
+  static constexpr char kCard[] = R"json({
+    "schema_version": 1,
+    "model": {"id": "example/duplex-audio", "name": "Duplex Audio"},
+    "programs": {
+      "source": {
+        "inputs": [{"path": "program/model/weights.loom", "format": "loom"}],
+        "libraries": [
+          {"path": "program/model/pack.loom", "format": "loom"},
+          {"path": "program/model/commands.loom", "format": "loom"}
+        ]
+      }
+    },
+    "services": {
+      "realtime": {
+        "kind": "realtime",
+        "version": 1,
+        "options": ["sample_rate", "frame_samples", "max_sessions"]
+      }
+    },
+    "variants": {
+      "default": {
+        "services": {
+          "realtime": {
+            "programs": ["source"],
+            "parameters": {
+              "model": {"files": [{"path": "parameter/model.safetensors", "format": "safetensors"}]}
+            },
+            "tokenizers": {
+              "text": {"path": "tokenizer.json", "format": "huggingface-json"}
+            }
+          }
+        }
+      }
+    },
+    "presets": {
+      "duplex": {
+        "service": "realtime",
+        "variant": "default",
+        "programs": "source",
+        "options": {
+          "sample_rate": 24000,
+          "frame_samples": 3200,
+          "max_sessions": 4
+        }
+      }
+    }
+  })json";
+  std::string path =
+      std::string(::testing::TempDir()) + "/realtime_card_test.json";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(kCard, sizeof(kCard) - 1);
+  }
+  loom_serve_model_configuration_t model;
+  IREE_ASSERT_OK(loom_serve_model_configuration_load(
+      iree_make_cstring_view(path.c_str()), IREE_SV("duplex"),
+      iree_allocator_system(), &model));
+  EXPECT_EQ(model.kind, LOOM_SERVICE_KIND_REALTIME);
+  EXPECT_EQ(std::string(model.name.data, model.name.size),
+            "example/duplex-audio");
+  EXPECT_NE(model.sources.card, nullptr);
+  EXPECT_NE(std::string(model.options.data, model.options.size)
+                .find("\"frame_samples\""),
+            std::string::npos);
+  loom_serve_model_configuration_deinitialize(&model);
+  std::remove(path.c_str());
 }
 
 }  // namespace
