@@ -830,6 +830,7 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
   }
   iree_status_t status = iree_ok_status();
   while (service->pending.count && iree_status_is_ok(status)) {
+    bool retrying_head = false;
     if (!service->pending.prepared.session) {
       loom_serve_text_pending_request_t* selected =
           service->pending.values[service->pending.admission.cursor];
@@ -843,7 +844,14 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
         }
         selected->prefix.producer = NULL;
       }
-      if (allow_preparation) {
+      if (allow_preparation && !loom_serve_text_begin_preparation(service) &&
+          service->pending.admission.cursor &&
+          service->pending.values[0]->continuation.session) {
+        // The prepared prefix may own every row. Projection may already have
+        // delivered its last wakeup, so revisit the head in this turn without
+        // probing the same blocked tail again if the head is still waiting.
+        loom_serve_text_restart_admission(service);
+        retrying_head = true;
         loom_serve_text_begin_preparation(service);
       }
       if (!service->pending.prepared.session ||
@@ -888,7 +896,8 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
     }
     if (!media_ready && !state_capacity) {
       memset(&service->pending.prepared, 0, sizeof(service->pending.prepared));
-      if (loom_serve_text_admission_blocked(&service->pending.admission,
+      if (!retrying_head &&
+          loom_serve_text_admission_blocked(&service->pending.admission,
                                             service->pending.count)) {
         continue;
       }

@@ -560,6 +560,60 @@ TEST_F(CapacityMediaServiceTest, ProjectionWaitsForItsTextContinuation) {
   EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
 }
 
+class TwoRowMediaServiceTest : public MediaServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = SourceTextServiceTest::ModelOptions();
+    options.row_count = 2;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = SourceTextServiceTest::ServiceOptions();
+    options.row_count = 2;
+    options.max_sessions = 2;
+    options.admission_overtakes = 2;
+    return options;
+  }
+};
+
+TEST_F(TwoRowMediaServiceTest, BackfillPastLastRowReturnsToProjectedHead) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  const auto image =
+      ImageMessage("a", "image/x-portable-arbitrarymap", kPam, "low", "b");
+  std::vector<int> clients;
+  ASSERT_NO_FATAL_FAILURE(SendTogether(
+      {Request(image, 4), Request(image, 4), Request(image, 4)}, &clients));
+  // A turn retiring a row can look idle while reporting progress. Follow
+  // those turns, but fail rather than parking if no wakeup remains.
+  const auto& runtime = interface_.runtime;
+  auto* self = runtime.self;
+  auto* notification = loom_serve_http_server_notification(server_);
+  while (!Idle()) {
+    const auto ticket = iree_notification_prepare_wait(notification);
+    IREE_ASSERT_OK(loom_runtime_device_group_advance(group_));
+    bool progress = false;
+    IREE_ASSERT_OK(runtime.vtable->advance(self, 0, &progress));
+    if (progress || !runtime.vtable->is_pending(self)) {
+      iree_notification_cancel_wait(notification);
+      ASSERT_TRUE(progress || Idle() || runtime.vtable->is_active(self))
+          << "No remaining work can wake the blocked image queue, queued="
+          << interface_.snapshot(self).queued_requests;
+    } else {
+      iree_notification_commit_wait(notification, ticket, IREE_DURATION_ZERO,
+                                    IREE_TIME_INFINITE_FUTURE);
+    }
+  }
+  ASSERT_EQ(interface_.snapshot(self).queued_requests, 0u);
+  EXPECT_EQ(interface_.telemetry.counters->completed, 3u);
+  EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
+  for (int client : clients) {
+    EXPECT_EQ(Read(client).find("HTTP/1.1 200"), 0u);
+  }
+}
+
 class OrderedMediaServiceTest
     : public MediaServiceTest,
       public ::testing::WithParamInterface<iree_host_size_t> {
