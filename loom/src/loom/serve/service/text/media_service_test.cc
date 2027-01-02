@@ -318,6 +318,40 @@ TEST_F(MultimodalPrefixServiceTest,
   EXPECT_EQ(Content(second_resp), Complete(second_expected, 4));
 }
 
+TEST_F(MultimodalPrefixServiceTest,
+       ZeroMaxTokensWarmsTextPrefixForMultimodalPrompts) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  const std::string warm =
+      R"({"model":"fixture-text","stream":false,"max_completion_tokens":0,)"
+      R"("messages":[)" +
+      Message("user", "abxabb") + "]}";
+  const int seed = Send(warm);
+  ASSERT_NO_FATAL_FAILURE(Accept(seed, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  const std::string seed_resp = Read(seed);
+  EXPECT_EQ(seed_resp.find("HTTP/1.1 200 OK\r\n"), 0u) << seed_resp;
+  EXPECT_NE(seed_resp.find(R"("completion_tokens":0)"), std::string::npos)
+      << seed_resp;
+
+  const int client =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap",
+                                kAlphaPam, "low", "x"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(client, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  const std::string response = Read(client);
+  Oracle expected;
+  expected.Consume("abxabb");
+  expected.Consume(Feature(11));
+  expected.Consume("x");
+  EXPECT_NE(response.find(R"("cached_tokens":6})"), std::string::npos)
+      << response;
+  EXPECT_EQ(Content(response), Complete(expected, 4));
+}
+
 class PreMediaPrefixServiceTest : public MediaServiceTest {
  protected:
   loom_serve_text_service_options_t ServiceOptions() const override {

@@ -522,7 +522,7 @@ class ClientTest(unittest.TestCase):
                         {"stream": "false"},
                         {"stream": True, "stream_options": {"include_usage": "yes"}},
                         {"tools": {}},
-                        {"max_completion_tokens": 0},
+                        {"max_completion_tokens": -1},
                         {
                             "messages": [
                                 {"role": "user", "content": [{"type": "unknown"}]}
@@ -534,6 +534,57 @@ class ClientTest(unittest.TestCase):
                             address, self.body(**options), expected=400
                         )
                         self.assertIn("message", error["error"])
+                    warm = self.request(address, self.body(max_completion_tokens=0))
+                    self.assertEqual(warm["choices"][0]["message"]["content"], "")
+                    self.assertEqual(warm["choices"][0]["finish_reason"], "length")
+                    self.assertEqual(warm["usage"]["completion_tokens"], 0)
+                    connection = http.client.HTTPConnection(
+                        address.hostname, address.port
+                    )
+                    try:
+                        connection.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            json.dumps(
+                                self.body(
+                                    stream=True,
+                                    stream_options={"include_usage": True},
+                                    max_completion_tokens=0,
+                                )
+                            ),
+                            {"Content-Type": "application/json"},
+                        )
+                        response = connection.getresponse()
+                        payload = response.read()
+                        self.assertEqual(response.status, 200, payload)
+                        self.assertEqual(
+                            response.getheader("Content-Type"),
+                            "text/event-stream",
+                        )
+                        self.assertEqual(
+                            response.getheader("Cache-Control"), "no-cache"
+                        )
+                        lines = [
+                            line[6:]
+                            for line in payload.splitlines()
+                            if line.startswith(b"data: ")
+                        ]
+                        self.assertEqual(lines.pop(), b"[DONE]")
+                        warm_events = [json.loads(line) for line in lines]
+                    finally:
+                        connection.close()
+                    self.assertEqual(
+                        warm_events[0]["choices"][0]["delta"]["role"],
+                        "assistant",
+                    )
+                    self.assertEqual(
+                        warm_events[-2]["choices"][0]["finish_reason"],
+                        "length",
+                    )
+                    self.assertEqual(warm_events[-1]["choices"], [])
+                    self.assertEqual(
+                        warm_events[-1]["usage"]["completion_tokens"], 0
+                    )
                     self.check_completion(
                         self.request(address, self.body()), "bx", "length", 4, 2
                     )

@@ -242,4 +242,34 @@ TEST_F(RegisteredSourceTextServiceTest,
       << cold_response;
 }
 
+TEST_F(SourceTextServiceTest, RawCompletionSupportsZeroMaxTokensPrefillOnly) {
+  Start(8);
+  for (bool stream : {false, true}) {
+    const std::string resp = Read(
+        Send(CompletionRequest("abxabb", 0, stream), "", "/v1/completions"));
+    EXPECT_EQ(resp.find("HTTP/1.1 200 OK\r\n"), 0u) << resp;
+    if (stream) {
+      EXPECT_NE(resp.find("Content-Type: text/event-stream\r\n"),
+                std::string::npos)
+          << resp;
+      EXPECT_NE(resp.find("Cache-Control: no-cache\r\n"), std::string::npos)
+          << resp;
+    }
+    EXPECT_EQ(CompletionContent(resp, stream), "");
+    EXPECT_NE(resp.find(R"("finish_reason":"length")"), std::string::npos)
+        << resp;
+    EXPECT_NE(resp.find(R"("prompt_tokens":6,"completion_tokens":0,)"),
+              std::string::npos)
+        << resp;
+    EXPECT_NE(resp.find(R"("prompt_ms":)"), std::string::npos) << resp;
+  }
+  // ignore_eos:true requires a positive explicit max_tokens.
+  const std::string rejected =
+      Read(Send(CompletionRequest("abxabb", 0, false, /*ignore_eos=*/true), "",
+                "/v1/completions"));
+  EXPECT_EQ(rejected.find("HTTP/1.1 400 Bad Request\r\n"), 0u) << rejected;
+  EXPECT_NE(rejected.find("positive explicit max_tokens"), std::string::npos)
+      << rejected;
+}
+
 }  // namespace

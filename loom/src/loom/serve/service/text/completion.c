@@ -74,9 +74,9 @@ static iree_status_t loom_serve_text_completion_parse(
   if (fields[3].value.data) {
     uint64_t max_tokens = 0;
     IREE_RETURN_IF_ERROR(iree_json_parse_uint64(fields[3].value, &max_tokens));
-    if (!max_tokens || max_tokens > INT32_MAX) {
+    if (max_tokens > INT32_MAX) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "output limit must be in [1, %d]", INT32_MAX);
+                              "output limit must be in [0, %d]", INT32_MAX);
     }
     request->max_tokens = (iree_host_size_t)max_tokens;
     request->flags |= LOOM_SERVE_TEXT_REQUEST_FLAG_EXPLICIT_MAX_TOKENS;
@@ -95,10 +95,11 @@ static iree_status_t loom_serve_text_completion_parse(
   }
   if (fields[5].type == IREE_JSON_VALUE_TYPE_TRUE) {
     if (!iree_any_bit_set(request->flags,
-                          LOOM_SERVE_TEXT_REQUEST_FLAG_EXPLICIT_MAX_TOKENS)) {
+                          LOOM_SERVE_TEXT_REQUEST_FLAG_EXPLICIT_MAX_TOKENS) ||
+        !request->max_tokens) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
-          "ignore_eos requires an explicit max_tokens output limit");
+          "ignore_eos requires a positive explicit max_tokens output limit");
     }
     request->flags |= LOOM_SERVE_TEXT_REQUEST_FLAG_IGNORE_EOS;
   }

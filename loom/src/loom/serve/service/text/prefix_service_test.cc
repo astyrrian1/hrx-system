@@ -291,6 +291,60 @@ TEST_F(PrefixServiceTest, CapturesSingleChunkColdPrefill) {
                  "abxabbxb", 2, 6);
 }
 
+TEST_F(PrefixServiceTest, ZeroMaxTokensWarmsPrefixCacheWithoutDecoding) {
+  Start(8);
+  // Non-streaming prefill-only request warms a six-token sub-window prompt.
+  const std::string warm_nonstream =
+      R"({"model":"fixture-text","stream":false,"max_completion_tokens":0,)"
+      R"("messages":[)" +
+      Message("user", "abxabb") + "]}";
+  const std::string resp1 = Read(Send(warm_nonstream));
+  EXPECT_EQ(resp1.find("HTTP/1.1 200 OK\r\n"), 0u) << resp1;
+  EXPECT_NE(resp1.find(R"("content":""},"finish_reason":"length")"),
+            std::string::npos)
+      << resp1;
+  EXPECT_NE(resp1.find(R"("prompt_tokens":6,"completion_tokens":0,)"),
+            std::string::npos)
+      << resp1;
+  EXPECT_NE(resp1.find(R"("cached_tokens":0})"), std::string::npos) << resp1;
+  ExpectResponse(Read(Send(Request(Message("user", "abxabbxa"), 2))),
+                 "abxabbxa", 2, 6);
+
+  EXPECT_NE(resp1.find(R"("prompt_ms":)"), std::string::npos) << resp1;
+  EXPECT_NE(resp1.find(R"("predicted_n":0,"predicted_ms":0,)"),
+            std::string::npos)
+      << resp1;
+
+  // Streaming prefill-only request with 12 uncached tokens (> chunk_size=8)
+  // spans two prefill epochs without decoding or emitting content deltas, and
+  // captures the full 18-token prefix.
+  const std::string warm_stream =
+      R"({"model":"fixture-text","stream":true,)"
+      R"("stream_options":{"include_usage":true},"max_completion_tokens":0,)"
+      R"("messages":[)" +
+      Message("user", "abxabbbaxabbxabxab") + "]}";
+  const std::string resp2 = Read(Send(warm_stream));
+  EXPECT_EQ(resp2.find("HTTP/1.1 200 OK\r\n"), 0u) << resp2;
+  EXPECT_NE(resp2.find("Content-Type: text/event-stream\r\n"),
+            std::string::npos)
+      << resp2;
+  EXPECT_NE(resp2.find("Cache-Control: no-cache\r\n"), std::string::npos)
+      << resp2;
+  EXPECT_NE(resp2.find(R"("delta":{"role":"assistant"})"), std::string::npos)
+      << resp2;
+  EXPECT_EQ(Content(resp2), "");
+  EXPECT_NE(resp2.find(R"("finish_reason":"length")"), std::string::npos)
+      << resp2;
+  EXPECT_NE(resp2.find(R"("prompt_tokens":18,"completion_tokens":0,)"),
+            std::string::npos)
+      << resp2;
+  EXPECT_NE(resp2.find(R"("cached_tokens":6})"), std::string::npos) << resp2;
+  EXPECT_NE(resp2.find(R"("prompt_ms":)"), std::string::npos) << resp2;
+  ExpectResponse(
+      Read(Send(Request(Message("user", "abxabbbaxabbxabxabxa"), 2))),
+      "abxabbbaxabbxabxabxa", 2, 18);
+}
+
 TEST_F(PrefixServiceTest, KeepsCompletedAndSharedPrefillStateSeparate) {
   Start(4);
   ExpectResponse(Read(Send(Request(Message("user", "abxabb"), 2))), "abxabb", 2,

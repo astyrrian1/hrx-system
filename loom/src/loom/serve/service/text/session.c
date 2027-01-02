@@ -437,6 +437,24 @@ static iree_status_t loom_serve_text_session_decode_tokens(
   return iree_ok_status();
 }
 
+void loom_serve_text_session_complete_empty(
+    loom_serve_text_session_t* session, iree_string_view_t model_name,
+    iree_string_builder_t* scratch, loom_serve_text_tool_calls_t* tool_calls) {
+  loom_serve_text_chat_t* chat = &session->request.chat;
+  loom_serve_text_chat_completion_deinitialize(&session->completion);
+  loom_serve_text_tool_calls_reset(tool_calls);
+  session->request.finish_reason = "length";
+  session->request.phase = LOOM_SERVE_TEXT_REQUEST_COMPLETED;
+  const loom_serve_text_response_t response =
+      loom_serve_text_response_metadata(session, model_name);
+  iree_status_t status = loom_serve_text_sink_complete(
+      session->request.sink, &response, &chat->output.content,
+      &chat->output.reasoning, tool_calls, IREE_SV("length"), scratch);
+  if (!iree_status_is_ok(status)) {
+    loom_serve_text_encoding_failed(session, status);
+  }
+}
+
 void loom_serve_text_session_append_tokens(
     loom_serve_text_session_t* session, iree_string_view_t model_name,
     iree_host_size_t count, const int32_t* tokens,

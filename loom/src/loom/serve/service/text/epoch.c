@@ -208,6 +208,7 @@ static void loom_serve_text_epoch_prepare_first(
     prefill_token_count += prefill ? scheduled[i].token_count : 0;
     const bool select =
         options->model_mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+        input->output_count > 0 &&
         (!prefill || scheduled[i].token_count == input->input_count);
     positions[i] = input->position;
     if (!prefill) {
@@ -255,7 +256,8 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
     const iree_host_size_t row = spans[first].row_index;
     const bool speculative = ready[first].minimum_count > 1;
     const bool select =
-        speculative || scheduled[i].token_count == ready[first].token_count;
+        speculative || (rows[first].output_count > 0 &&
+                        scheduled[i].token_count == ready[first].token_count);
     next_spans[i] = (loom_serve_text_span_t){
         .row_index = row,
         .token_count = scheduled[i].token_count,

@@ -10,7 +10,7 @@ iree_host_size_t loom_serve_text_request_reservation(
     iree_host_size_t context_capacity, iree_host_size_t input_count,
     iree_host_size_t output_count, iree_host_size_t proposal_depth,
     iree_host_size_t block_size) {
-  iree_host_size_t extent = input_count + output_count - 1;
+  iree_host_size_t extent = input_count + (output_count ? output_count - 1 : 0);
   if (proposal_depth && output_count >= 3 &&
       context_capacity - input_count >= proposal_depth + 1) {
     // The last two-output verifier writes one anchor and a full draft, while

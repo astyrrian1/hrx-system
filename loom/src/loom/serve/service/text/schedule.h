@@ -17,7 +17,8 @@ extern "C" {
 // input_count includes retained and appended input. The final selected output
 // stays pending and does not enter KV. Legal speculative steps may transiently
 // write past that committed endpoint, even when output credit is only two.
-// Positive input/output counts already fit context_capacity; proposal_depth is
+// Positive input_count and nonnegative output_count already fit
+// context_capacity; proposal_depth is
 // within the source-validated draft depth and block_size is positive. No
 // allocation or state mutation.
 iree_host_size_t loom_serve_text_request_reservation(

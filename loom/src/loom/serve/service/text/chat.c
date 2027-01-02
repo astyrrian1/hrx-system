@@ -1255,9 +1255,9 @@ static iree_status_t loom_serve_text_chat_request_render(
   if (limit.data) {
     uint64_t max_tokens = 0;
     IREE_RETURN_IF_ERROR(iree_json_parse_uint64(limit, &max_tokens));
-    if (!max_tokens || max_tokens > INT32_MAX) {
+    if (max_tokens > INT32_MAX) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "output limit must be in [1, %d]", INT32_MAX);
+                              "output limit must be in [0, %d]", INT32_MAX);
     }
     history->chat->max_tokens = (iree_host_size_t)max_tokens;
     history->chat->flags |= LOOM_SERVE_TEXT_REQUEST_FLAG_EXPLICIT_MAX_TOKENS;
@@ -1302,20 +1302,24 @@ static iree_status_t loom_serve_text_chat_request_render(
       fields[1].value, loom_serve_text_chat_history_message, history);
   IREE_TRACE_ZONE_END(z_messages);
   IREE_RETURN_IF_ERROR(status);
-  IREE_TRACE_ZONE_BEGIN_NAMED(z_end, "loom_serve_text_chat_end");
-  status = loom_serve_text_chat_render(
-      history->chat->policy, history->chat->policy->chat_end, 0, NULL, 1,
-      &history->state, history->context, &history->chat->prompt,
-      history->chat->host_allocator, &history->chat->output.initial_state, NULL,
-      &explained);
-  IREE_TRACE_ZONE_END(z_end);
-  if (!iree_status_is_ok(status)) {
-    history->has_explanation = explained;
-    history->failure.stage = LOOM_SERVE_TEXT_REQUEST_STAGE_CHAT_END;
-    return status;
+  if (history->chat->max_tokens ||
+      iree_any_bit_set(history->chat->flags,
+                       LOOM_SERVE_TEXT_REQUEST_FLAG_COUNT_INPUT)) {
+    IREE_TRACE_ZONE_BEGIN_NAMED(z_end, "loom_serve_text_chat_end");
+    status = loom_serve_text_chat_render(
+        history->chat->policy, history->chat->policy->chat_end, 0, NULL, 1,
+        &history->state, history->context, &history->chat->prompt,
+        history->chat->host_allocator, &history->chat->output.initial_state,
+        NULL, &explained);
+    IREE_TRACE_ZONE_END(z_end);
+    if (!iree_status_is_ok(status)) {
+      history->has_explanation = explained;
+      history->failure.stage = LOOM_SERVE_TEXT_REQUEST_STAGE_CHAT_END;
+      return status;
+    }
+    history->chat->output.state = history->chat->output.initial_state;
   }
-  history->chat->output.state = history->chat->output.initial_state;
-  if (has_tools &&
+  if (has_tools && history->chat->max_tokens &&
       !iree_any_bit_set(history->chat->flags,
                         LOOM_SERVE_TEXT_REQUEST_FLAG_COUNT_INPUT)) {
     // Only parse_tools needs these declarations after the render completes.

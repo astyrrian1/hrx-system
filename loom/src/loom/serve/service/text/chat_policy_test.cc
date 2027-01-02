@@ -337,7 +337,7 @@ TEST_F(SourceChatPolicyTest, OutputBudgetsUseSignedTokenCoordinates) {
     const std::string prefix =
         R"({"model":"fixture-text","messages":[{"role":"user","content":"a"}],")" +
         std::string(field) + "\":";
-    for (uint32_t capacity : {16385u, 1048576u, uint32_t{INT32_MAX}}) {
+    for (uint32_t capacity : {0u, 16385u, 1048576u, uint32_t{INT32_MAX}}) {
       const std::string body = prefix + std::to_string(capacity) + "}";
       loom_serve_text_chat_t chat = {};
       IREE_ASSERT_OK(loom_serve_text_chat_initialize(
@@ -346,7 +346,7 @@ TEST_F(SourceChatPolicyTest, OutputBudgetsUseSignedTokenCoordinates) {
       EXPECT_EQ(chat.max_tokens, capacity);
       loom_serve_text_chat_deinitialize(&chat);
     }
-    for (const char* value : {"0", "-1", "2147483648", "4294967296", "1.5"}) {
+    for (const char* value : {"-1", "2147483648", "4294967296", "1.5"}) {
       const std::string body = prefix + value + "}";
       loom_serve_text_chat_t chat = {};
       IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,

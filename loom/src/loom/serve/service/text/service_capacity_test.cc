@@ -476,7 +476,8 @@ TEST_P(TextPeerLifetimeTest, ResetAfterFinYieldsRowToHalfClosedReader) {
 }
 
 TEST_P(TextPeerLifetimeTest, HalfCloseBeforeAdmissionPreservesErrorStatus) {
-  loom_serve::testing::HttpClient client(Send(ChatRequest(0)));
+  loom_serve::testing::HttpClient client(
+      Send(ChatRequest(static_cast<size_t>(INT32_MAX) + 1)));
   ASSERT_EQ(shutdown(client.get(), SHUT_WR), 0);
   loom_serve_http_claim_t* connection = nullptr;
   ASSERT_NO_FATAL_FAILURE(Accept(client.get(), interface_, &connection));
