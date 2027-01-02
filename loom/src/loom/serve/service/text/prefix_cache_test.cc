@@ -236,4 +236,78 @@ TEST_F(PrefixCacheTest,
   EXPECT_EQ(entry->incarnation, replacement_incarnation);
 }
 
+TEST_F(PrefixCacheTest, SplitMediaBoundarySkipsCaptureWithoutEviction) {
+  InitializeCache(1);
+  const std::array<int32_t, 12> first_tokens = {0, 1, 2, 0, 1, 2,
+                                                0, 1, 2, 0, 1, 2};
+  const std::array<int32_t, 12> second_tokens = {2, 1, 0, 2, 1, 0,
+                                                 2, 1, 0, 2, 1, 0};
+  loom_serve_text_row_t* first_row = nullptr;
+  ASSERT_NO_FATAL_FAILURE(PrepareRow(0, &first_row));
+  loom_serve_text_prefix_request_t first_request;
+  loom_serve_text_prefix_request_initialize(nullptr, &first_request);
+  bool submitted = false, evicted = false;
+  Append(first_row, first_tokens, 0, 5);
+  Submit(first_row, first_tokens, 5, 4, 10, &first_request, nullptr, &submitted,
+         &evicted);
+  ASSERT_TRUE(submitted);
+  const uint64_t preserved_incarnation = cache_.entries[0].incarnation;
+
+  // A projection spanning [3, 6) straddles a five-token cut. Capture must
+  // return cleanly without evicting the existing cache entry.
+  loom_serve_text_media_projection_t projection = {};
+  projection.feature_count = 3;
+  projection.identity.position = 3;
+  projection.identity.digest.bytes[0] = 0x5a;
+  loom_serve_text_chat_t media_chat = {};
+  media_chat.projections.values = &projection;
+  media_chat.projections.count = 1;
+
+  loom_serve_text_row_t* second_row = nullptr;
+  ASSERT_NO_FATAL_FAILURE(PrepareRow(1, &second_row));
+  loom_serve_text_prefix_request_t second_request;
+  loom_serve_text_prefix_request_initialize(nullptr, &second_request);
+  Append(second_row, second_tokens, 0, 5);
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(loom_serve_text_prefix_cache_submit(
+      &cache_, &media_chat, second_row, 5, second_tokens.data(), 4, 10,
+      &second_request, nullptr, &evicted, &frontier));
+  EXPECT_EQ(frontier.semaphores[0], nullptr);
+  EXPECT_FALSE(evicted);
+  EXPECT_EQ(cache_.count, 1u);
+  EXPECT_EQ(cache_.entries[0].incarnation, preserved_incarnation);
+  EXPECT_EQ(second_request.created.entry, nullptr);
+}
+
+TEST_F(PrefixCacheTest, PrefixPinDoesNotLeakPredictionOrEosState) {
+  InitializeCache(1);
+  const std::array<int32_t, 8> tokens = {0, 1, 2, 0, 1, 2, 0, 1};
+  loom_serve_text_row_t* producer = nullptr;
+  ASSERT_NO_FATAL_FAILURE(PrepareRow(0, &producer));
+  // Run a selecting prefill so producer->has_prediction becomes true.
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = 5,
+      .token_ids = tokens.data(),
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &span));
+  ASSERT_EQ(loom_serve_text_row_position(producer), 5u);
+
+  loom_serve_text_prefix_request_t request;
+  loom_serve_text_prefix_request_initialize(nullptr, &request);
+  bool submitted = false, evicted = false;
+  Submit(producer, tokens, 5, 4, 5, &request, nullptr, &submitted, &evicted);
+  ASSERT_TRUE(submitted);
+
+  loom_serve_text_row_t* restored = loom_serve_text_model_row(model_, 1);
+  bool admitted = false;
+  IREE_ASSERT_OK(loom_serve_text_row_try_reserve(
+      restored, LOOM_SERVE_TEXT_RESERVE_CHECKPOINT, cache_.entries[0].state, 32,
+      &admitted));
+  ASSERT_TRUE(admitted);
+  EXPECT_FALSE(loom_serve_text_row_is_eos(restored));
+  EXPECT_EQ(loom_serve_text_row_token(restored), 0);
+}
+
 }  // namespace

@@ -367,6 +367,57 @@ static void loom_serve_text_enqueue(loom_serve_text_service_t* service,
 // Delivery owns a published slot and a staging slot. An empty stage permits
 // another epoch even while the preceding output is unread. A full stage behind
 // a stalled sink pauses only that row; cancellation waits for retirement.
+// When automatic prefix caching is enabled and an uncaptured prefill precedes
+// a media projection within the current prefill window, stop the epoch right
+// before that projection so the shared text prefix is captured cleanly without
+// straddling projected media features.
+static iree_host_size_t loom_serve_text_pre_media_limit(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session) {
+  if (!service->prefixes.capacity ||
+      session->mode != LOOM_SERVE_TEXT_MODE_GENERATE ||
+      session->request.prefix.created.entry ||
+      (session->request.retained_count &&
+       !session->request.prefix.restored.entry)) {
+    return 0;
+  }
+  const iree_host_size_t cur =
+      session->request.input.origin + session->request.input.offset;
+  const iree_host_size_t rem =
+      session->request.input.count - session->request.input.offset;
+  const iree_host_size_t window =
+      loom_serve_text_prefill_window(&service->scheduling);
+  const loom_serve_text_chat_t* chat = &session->request.chat;
+  for (iree_host_size_t i = 0; i < chat->projections.count; ++i) {
+    const iree_host_size_t begin =
+        chat->projections.values[i].identity.position;
+    if (begin <= cur) {
+      continue;
+    }
+    if (begin >= service->pool.geometry.block_size && begin < cur + rem &&
+        begin - cur <= window) {
+      return begin - cur;
+    }
+    break;
+  }
+  return 0;
+}
+
+static bool loom_serve_text_at_media_boundary(
+    const loom_serve_text_chat_t* chat, iree_host_size_t count) {
+  for (iree_host_size_t i = 0; i < chat->projections.count; ++i) {
+    const iree_host_size_t begin =
+        chat->projections.values[i].identity.position;
+    if (begin == count) {
+      return true;
+    }
+    if (begin > count) {
+      break;
+    }
+  }
+  return false;
+}
+
 static void loom_serve_text_prepare_ready(loom_serve_text_service_t* service,
                                           loom_serve_text_session_t* session,
                                           bool* out_progress,
@@ -410,8 +461,11 @@ static void loom_serve_text_prepare_ready(loom_serve_text_service_t* service,
     return;
   }
   if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL) {
-    *out_ready = (loom_serve_ready_span_t){
-        session->request.input.count - session->request.input.offset, 1};
+    const iree_host_size_t remaining =
+        session->request.input.count - session->request.input.offset;
+    const iree_host_size_t limit =
+        loom_serve_text_pre_media_limit(service, session);
+    *out_ready = (loom_serve_ready_span_t){limit ? limit : remaining, 1};
   } else {
     // An ignored EOS is known input and cannot anchor a speculative span.
     // A final single output cannot amortize drafting. Near the context limit,
@@ -506,6 +560,8 @@ static bool loom_serve_text_prepare_epoch_rows(
         .input_count = prefill ? session->request.input.count -
                                      session->request.input.offset
                                : 0,
+        .prefill_limit =
+            prefill ? loom_serve_text_pre_media_limit(service, session) : 0,
         .input_offset =
             session->request.input.origin + session->request.input.offset,
         .media = prefill ? loom_serve_text_media_request_input(
@@ -708,11 +764,22 @@ static iree_status_t loom_serve_text_capture_prefix(
         service->sessions[service->epoch.spans[i].row_index];
     const iree_host_size_t count =
         session->request.input.origin + session->request.input.offset;
+    const iree_host_size_t window =
+        loom_serve_text_prefill_window(&service->scheduling);
+    // A single-chunk cold prefill that retired without a chained continuation
+    // decode carries exact prefill state at row position == count.
+    const bool cold_single_chunk =
+        session->request.phase == LOOM_SERVE_TEXT_REQUEST_DECODE &&
+        !session->request.retained_count && !session->request.input.origin &&
+        session->request.input.offset == session->request.input.count &&
+        session->request.input.count <= window &&
+        loom_serve_text_row_position(session->row) == count;
     // Share state built from cold prefill or a shared prefill checkpoint.
     // Even with all input IDs present, a completed row can carry decode state
     // that differs numerically from prefill of the same IDs.
     if (!service->epoch.prefill[i] ||
-        session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
+        (session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+         !cold_single_chunk) ||
         (session->request.retained_count &&
          !session->request.prefix.restored.entry) ||
         count < service->pool.geometry.block_size ||
@@ -721,15 +788,18 @@ static iree_status_t loom_serve_text_capture_prefix(
     }
     // Stable semantic thresholds choose naturally retired frontiers without
     // making cache policy depend on the physical scheduling cut.
-    const iree_host_size_t window =
-        loom_serve_text_prefill_window(&service->scheduling);
     const iree_host_size_t input_count =
         session->request.input.origin + session->request.input.count;
+    const bool at_media_boundary =
+        loom_serve_text_at_media_boundary(&session->request.chat, count);
     const iree_host_size_t capture_start =
-        session->request.input.origin +
-        iree_min(session->request.input.count, window);
+        at_media_boundary ? count
+                          : session->request.input.origin +
+                                iree_min(session->request.input.count, window);
     const iree_host_size_t extension_start =
-        input_count - iree_min(input_count, window);
+        (cold_single_chunk || at_media_boundary)
+            ? count
+            : input_count - iree_min(input_count, window);
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
     status = loom_serve_text_prefix_cache_submit(

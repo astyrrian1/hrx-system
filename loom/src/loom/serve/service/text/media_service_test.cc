@@ -235,6 +235,200 @@ TEST_F(PrefixMediaServiceTest, PublishedPrefixElidesSiblingProjection) {
   EXPECT_EQ(Content(response), Complete(branch, 4));
 }
 
+class MultimodalPrefixServiceTest : public MediaServiceTest {
+ protected:
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = MediaServiceTest::ServiceOptions();
+    options.prefix_cache_capacity = 2;
+    options.chunk_size = 8;
+    return options;
+  }
+};
+
+TEST_F(MultimodalPrefixServiceTest,
+       TextPrefixServesMultimodalPromptsWithDifferentImages) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  const int seed = Send(Request(Message("user", "abxabb"), 2));
+  ASSERT_NO_FATAL_FAILURE(Accept(seed, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  const std::string seed_response = Read(seed);
+  EXPECT_EQ(Content(seed_response), Oracle::Complete("abxabb", 2));
+  EXPECT_NE(seed_response.find(R"("cached_tokens":0})"), std::string::npos);
+
+  const auto run_image = [&](const char* pam, int32_t feature,
+                             const char* suffix) {
+    const int client =
+        Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap",
+                                  pam, "low", suffix),
+                     4));
+    ASSERT_NO_FATAL_FAILURE(Accept(client, interface_, &connection));
+    ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+    const std::string response = Read(client);
+    Oracle expected;
+    expected.Consume("abxabb");
+    expected.Consume(feature);
+    expected.Consume(suffix);
+    EXPECT_NE(response.find(R"("cached_tokens":6})"), std::string::npos)
+        << response;
+    EXPECT_EQ(Content(response), Complete(expected, 4));
+  };
+  run_image(kPam, Feature(511), "a");
+  run_image(kAlphaPam, Feature(11), "x");
+}
+
+TEST_F(MultimodalPrefixServiceTest,
+       ColdMultimodalAlignsPreMediaFrontierForDifferentImages) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  // Eight total tokens fit in one chunk_size=8 window, with kPam at offset 6.
+  // Pre-media frontier alignment captures all 6 text tokens before projecting
+  // kPam, so a different trailing image hits cached_tokens=6 with zero warmup.
+  const int first = Send(Request(
+      ImageMessage("abxabb", "image/x-portable-arbitrarymap", kPam, "low", "a"),
+      4));
+  ASSERT_NO_FATAL_FAILURE(Accept(first, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle first_expected;
+  first_expected.Consume("abxabb");
+  first_expected.Consume(Feature(511));
+  first_expected.Consume("a");
+  const std::string first_resp = Read(first);
+  EXPECT_NE(first_resp.find(R"("cached_tokens":0})"), std::string::npos)
+      << first_resp;
+  EXPECT_EQ(Content(first_resp), Complete(first_expected, 4));
+
+  const int second =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap",
+                                kAlphaPam, "low", "x"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(second, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle second_expected;
+  second_expected.Consume("abxabb");
+  second_expected.Consume(Feature(11));
+  second_expected.Consume("x");
+  const std::string second_resp = Read(second);
+  EXPECT_NE(second_resp.find(R"("cached_tokens":6})"), std::string::npos)
+      << second_resp;
+  EXPECT_EQ(Content(second_resp), Complete(second_expected, 4));
+}
+
+class PreMediaPrefixServiceTest : public MediaServiceTest {
+ protected:
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = MediaServiceTest::ServiceOptions();
+    options.prefix_cache_capacity = 2;
+    options.chunk_size = 4;
+    return options;
+  }
+};
+
+TEST_F(PreMediaPrefixServiceTest,
+       ConcurrentDifferentImagesFollowSharedPreMediaPrefix) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  const int first =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap", kPam,
+                                "low", "ax"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(first, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] {
+    return std::string(interface_.snapshot(interface_.runtime.self).phase) ==
+           "execute";
+  }));
+  // Producer is prefilling chunk 1 ([0..4)) before kPam at offset 6. A sibling
+  // with a different image at offset 6 follows via follow_prefill and reuses
+  // the 4-token pre-media prefix once chunk 1 captures it.
+  const int second =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap",
+                                kAlphaPam, "low", "bx"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(second, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle first_expected;
+  first_expected.Consume("abxabb");
+  first_expected.Consume(Feature(511));
+  first_expected.Consume("ax");
+  Oracle second_expected;
+  second_expected.Consume("abxabb");
+  second_expected.Consume(Feature(11));
+  second_expected.Consume("bx");
+  EXPECT_EQ(Content(Read(first)), Complete(first_expected, 4));
+  const std::string second_resp = Read(second);
+  EXPECT_EQ(Content(second_resp), Complete(second_expected, 4));
+  EXPECT_NE(second_resp.find(R"("cached_tokens":4})"), std::string::npos)
+      << second_resp;
+}
+
+TEST_F(PreMediaPrefixServiceTest, PreMediaFrontierServesDifferentImages) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  const int first =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap", kPam,
+                                "low", "ax"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(first, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle first_expected;
+  first_expected.Consume("abxabb");
+  first_expected.Consume(Feature(511));
+  first_expected.Consume("ax");
+  EXPECT_EQ(Content(Read(first)), Complete(first_expected, 4));
+
+  const int second =
+      Send(Request(ImageMessage("abxabb", "image/x-portable-arbitrarymap",
+                                kAlphaPam, "low", "bx"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(second, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  const std::string second_response = Read(second);
+  Oracle second_expected;
+  second_expected.Consume("abxabb");
+  second_expected.Consume(Feature(11));
+  second_expected.Consume("bx");
+  EXPECT_NE(second_response.find(R"("cached_tokens":4})"), std::string::npos)
+      << second_response;
+  EXPECT_EQ(Content(second_response), Complete(second_expected, 4));
+}
+
+TEST_F(PrefixMediaServiceTest, MediaFrontierRejectsDifferentImageAtSameOffset) {
+  if (!loom_service_media_image_codec(IREE_CODEC_IMAGE_FORMAT_PAM)) {
+    GTEST_SKIP() << "PAM codec is disabled";
+  }
+  loom_serve_http_claim_t* connection = nullptr;
+  const int first =
+      Send(Request(ImageMessage("ab", "image/x-portable-arbitrarymap", kPam,
+                                "low", "xabbxa"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(first, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  (void)Read(first);
+
+  const int second =
+      Send(Request(ImageMessage("ab", "image/x-portable-arbitrarymap",
+                                kAlphaPam, "low", "xabbxb"),
+                   4));
+  ASSERT_NO_FATAL_FAILURE(Accept(second, interface_, &connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  const std::string response = Read(second);
+  Oracle expected;
+  expected.Consume("ab");
+  expected.Consume(Feature(11));
+  expected.Consume("xabbxb");
+  EXPECT_NE(response.find(R"("cached_tokens":0})"), std::string::npos)
+      << response;
+  EXPECT_EQ(Content(response), Complete(expected, 4));
+}
+
 class CachedMediaServiceTest : public MediaServiceTest {
  protected:
   loom_serve_text_service_options_t ServiceOptions() const override {

@@ -330,6 +330,60 @@ TEST_F(TextMediaTest, IdenticalMarkersCanOccupyDifferentTokenPositions) {
   loom_serve_text_chat_media_identity_deinitialize(&identity);
 }
 
+TEST_F(TextMediaTest, PrefixIdentityAndEqualityRespectProjectionBoundaries) {
+  ApplyMessagePlan();
+  // Projection 0 occupies [2, 5) (feature_count=3); projection 1 occupies
+  // [7, 8) (feature_count=1).
+  chat_.projections.values[0].identity.position = 2;
+  chat_.projections.values[0].feature_count = 3;
+  chat_.projections.values[1].identity.position = 7;
+  chat_.projections.values[1].feature_count = 1;
+
+  auto capture = [&](size_t position, bool expect_splits, size_t expect_count) {
+    loom_serve_text_chat_media_identity_t identity = {};
+    bool splits = false;
+    IREE_ASSERT_OK(loom_serve_text_chat_media_identity_initialize_prefix(
+        &chat_, position, iree_allocator_system(), &identity, &splits));
+    EXPECT_EQ(splits, expect_splits) << "position=" << position;
+    EXPECT_EQ(identity.count, expect_count) << "position=" << position;
+    if (!splits) {
+      EXPECT_TRUE(loom_serve_text_chat_media_identity_matches_input(
+          &identity, &chat_, position))
+          << "position=" << position;
+    }
+    loom_serve_text_chat_media_identity_deinitialize(&identity);
+  };
+  capture(0, /*expect_splits=*/false, 0);
+  capture(2, /*expect_splits=*/false, 0);
+  capture(3, /*expect_splits=*/true, 0);
+  capture(4, /*expect_splits=*/true, 0);
+  capture(5, /*expect_splits=*/false, 1);
+  capture(7, /*expect_splits=*/false, 1);
+  capture(8, /*expect_splits=*/false, 2);
+
+  // Prefix equality accepts a different image starting at or after position,
+  // and rejects a split projection or mismatched image before position.
+  std::array other_projections = {chat_.projections.values[0],
+                                  chat_.projections.values[1]};
+  other_projections[1].identity.digest.bytes[0] ^= 1;
+  loom_serve_text_chat_t other = {};
+  other.projections.values = other_projections.data();
+  other.projections.count = other_projections.size();
+  EXPECT_TRUE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 2));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 3));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 4));
+  EXPECT_TRUE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 5));
+  EXPECT_TRUE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 7));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&chat_, &other, 8));
+
+  loom_serve_text_chat_t text_only = {};
+  EXPECT_TRUE(loom_serve_text_chat_media_equal_prefix(&chat_, &text_only, 2));
+  EXPECT_TRUE(loom_serve_text_chat_media_equal_prefix(&text_only, &chat_, 2));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&chat_, &text_only, 5));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&text_only, &chat_, 3));
+  EXPECT_FALSE(loom_serve_text_chat_media_equal_prefix(&text_only, &chat_, 5));
+}
+
 TEST_F(TextMediaTest, BuildsSuffixPlanOnlyAtExactMarkerBoundaries) {
   IREE_ASSERT_OK(iree_string_builder_append_string(
       &chat_.prompt, IREE_SV("0123456789abcdefghijklmnop")));

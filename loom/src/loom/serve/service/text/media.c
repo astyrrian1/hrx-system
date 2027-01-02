@@ -344,27 +344,59 @@ iree_status_t loom_serve_text_media_parse_spans(
   return status;
 }
 
-iree_status_t loom_serve_text_chat_media_identity_initialize(
-    const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
+static iree_status_t loom_serve_text_chat_media_identity_copy(
+    const loom_serve_text_chat_t* chat, iree_host_size_t count,
+    iree_allocator_t host_allocator,
     loom_serve_text_chat_media_identity_t* out_identity) {
   memset(out_identity, 0, sizeof(*out_identity));
-  if (!chat->projections.count) {
+  if (!count) {
     return iree_ok_status();
   }
   iree_vm_buffer_t* storage = NULL;
   IREE_RETURN_IF_ERROR(iree_vm_buffer_create(
-      chat->projections.count *
-          sizeof(loom_serve_text_media_projection_identity_t),
+      count * sizeof(loom_serve_text_media_projection_identity_t),
       iree_alignof(loom_serve_text_media_projection_identity_t), host_allocator,
       &storage));
   loom_serve_text_media_projection_identity_t* identities =
       iree_vm_buffer_data(storage);
-  for (iree_host_size_t i = 0; i < chat->projections.count; ++i) {
+  for (iree_host_size_t i = 0; i < count; ++i) {
     identities[i] = chat->projections.values[i].identity;
   }
-  *out_identity = (loom_serve_text_chat_media_identity_t){
-      .storage = storage, .count = chat->projections.count};
+  *out_identity = (loom_serve_text_chat_media_identity_t){.storage = storage,
+                                                          .count = count};
   return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_chat_media_identity_initialize(
+    const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
+    loom_serve_text_chat_media_identity_t* out_identity) {
+  return loom_serve_text_chat_media_identity_copy(chat, chat->projections.count,
+                                                  host_allocator, out_identity);
+}
+
+iree_status_t loom_serve_text_chat_media_identity_initialize_prefix(
+    const loom_serve_text_chat_t* chat, iree_host_size_t position,
+    iree_allocator_t host_allocator,
+    loom_serve_text_chat_media_identity_t* out_identity,
+    bool* out_splits_media) {
+  memset(out_identity, 0, sizeof(*out_identity));
+  *out_splits_media = false;
+  iree_host_size_t prefix_count = 0;
+  for (iree_host_size_t i = 0; i < chat->projections.count; ++i) {
+    const loom_serve_text_media_projection_t* projection =
+        &chat->projections.values[i];
+    const uint64_t begin = projection->identity.position;
+    if (begin >= (uint64_t)position) {
+      break;
+    }
+    if (projection->feature_count > (uint64_t)position - begin) {
+      *out_splits_media = true;
+      return iree_ok_status();
+    }
+    ++prefix_count;
+  }
+  return loom_serve_text_chat_media_identity_copy(chat, prefix_count,
+                                                  host_allocator, out_identity);
 }
 
 void loom_serve_text_chat_media_identity_retain(
@@ -460,4 +492,32 @@ bool loom_serve_text_chat_media_equal(const loom_serve_text_chat_t* lhs,
     }
   }
   return true;
+}
+
+bool loom_serve_text_chat_media_equal_prefix(const loom_serve_text_chat_t* lhs,
+                                             const loom_serve_text_chat_t* rhs,
+                                             iree_host_size_t position) {
+  iree_host_size_t count = 0;
+  for (; count < lhs->projections.count; ++count) {
+    const loom_serve_text_media_projection_t* a =
+        &lhs->projections.values[count];
+    const uint64_t begin = a->identity.position;
+    if (begin >= (uint64_t)position) {
+      break;
+    }
+    if (a->feature_count > (uint64_t)position - begin ||
+        count >= rhs->projections.count) {
+      return false;
+    }
+    const loom_serve_text_media_projection_t* b =
+        &rhs->projections.values[count];
+    if (a->identity.position != b->identity.position ||
+        !loom_service_media_digest_equal(&a->identity.digest,
+                                         &b->identity.digest)) {
+      return false;
+    }
+  }
+  return count == rhs->projections.count ||
+         (uint64_t)rhs->projections.values[count].identity.position >=
+             (uint64_t)position;
 }

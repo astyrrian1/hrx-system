@@ -773,6 +773,12 @@ iree_status_t loom_serve_text_row_submit_pin(
     loom_serve_text_row_t* row, loom_serve_text_checkpoint_t** out_checkpoint,
     loom_runtime_execution_frontier_t* out_frontier);
 
+// Pins an immutable prefill-only prefix checkpoint without retaining any
+// selected/unconsumed prediction or EOS state from the source row.
+iree_status_t loom_serve_text_row_submit_prefix_pin(
+    loom_serve_text_row_t* row, loom_serve_text_checkpoint_t** out_checkpoint,
+    loom_runtime_execution_frontier_t* out_frontier);
+
 // Synchronous outer-thread join over pin submission. Publishes a ready handle
 // only on successful completion; capacity denial and failure leave NULL.
 iree_status_t loom_serve_text_row_try_pin(

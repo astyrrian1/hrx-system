@@ -275,6 +275,22 @@ TEST_F(PrefixServiceTest, SharesActiveSourceWithIndependentDivergentRequests) {
   EXPECT_NE(log.find(R"("event":"prefix_capture")"), std::string::npos) << log;
 }
 
+TEST_F(PrefixServiceTest, CapturesSingleChunkColdPrefill) {
+  Start(8);
+  // Six tokens fit inside a single eight-token prefill window while still
+  // exceeding one four-token KV page. A longer prompt should reuse it.
+  ExpectResponse(Read(Send(Request(Message("user", "abxabb"), 2))), "abxabb", 2,
+                 0);
+  ExpectResponse(Read(Send(Request(Message("user", "abxabbxa"), 2))),
+                 "abxabbxa", 2, 6);
+  // An identical six-token request requires strict prefix matching at
+  // admission and completes without duplicating the cached frontier.
+  ExpectResponse(Read(Send(Request(Message("user", "abxabb"), 2))), "abxabb", 2,
+                 0);
+  ExpectResponse(Read(Send(Request(Message("user", "abxabbxb"), 2))),
+                 "abxabbxb", 2, 6);
+}
+
 TEST_F(PrefixServiceTest, KeepsCompletedAndSharedPrefillStateSeparate) {
   Start(4);
   ExpectResponse(Read(Send(Request(Message("user", "abxabb"), 2))), "abxabb", 2,

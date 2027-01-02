@@ -14,9 +14,9 @@
 extern "C" {
 #endif
 
-// An exact consumed-token and complete ordered-media frontier, independent of
-// canonical chat histories. The service owner protects a selected record
-// through reservation readiness.
+// An exact consumed-token and prefix-bounded ordered-media frontier,
+// independent of canonical chat histories. The service owner protects a
+// selected record through reservation readiness.
 typedef struct loom_serve_text_prefix_entry_t {
   // Owned immutable endpoint; NULL denotes an available record.
   loom_serve_text_checkpoint_t* state;
@@ -82,10 +82,10 @@ void loom_serve_text_prefix_cache_reset(loom_serve_text_prefix_cache_t* cache,
 void loom_serve_text_prefix_cache_deinitialize(
     loom_serve_text_prefix_cache_t* cache);
 
-// Finds the longest exact strict token prefix with the same complete ordered
-// media identity. At least one known input remains so selection runs normally;
-// this never synthesizes a selected pending token. Lookup is cold admission
-// work and does not change recency on failed retries.
+// Finds the longest exact strict token prefix with matching ordered media
+// identity within [0, entry->count). At least one known input remains so
+// selection runs normally; this never synthesizes a selected pending token.
+// Lookup is cold admission work and does not change recency on failed retries.
 loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     iree_host_size_t count, const int32_t* tokens);

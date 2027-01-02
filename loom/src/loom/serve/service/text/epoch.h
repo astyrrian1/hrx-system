@@ -53,6 +53,9 @@ typedef struct loom_serve_text_epoch_row_t {
   const int32_t* input_tokens;
   // Number of unconsumed known input IDs; zero for decode.
   iree_host_size_t input_count;
+  // Optional prefix-boundary cap for this publication; zero is unlimited.
+  // Caps scheduled prefill tokens without treating the cap as prompt end.
+  iree_host_size_t prefill_limit;
   // Absolute first unconsumed input in the request's prepared token array.
   iree_host_size_t input_offset;
   // Borrowed projected request media, or NULL for an ordinary text request.

@@ -88,8 +88,13 @@ static void loom_serve_text_epoch_prepare_first_ready(
     iree_host_size_t available = rows[i].input_count;
     if (!available) {
       available = minimum;
-    } else if (retain_continuation && available > minimum) {
-      --available;
+    } else {
+      if (rows[i].prefill_limit) {
+        available = iree_min(available, rows[i].prefill_limit);
+      }
+      if (retain_continuation && available > minimum) {
+        --available;
+      }
     }
     ready[i] = (loom_serve_ready_span_t){available, minimum};
   }
@@ -144,11 +149,14 @@ static bool loom_serve_text_epoch_prepare_continuation_ready(
   for (iree_host_size_t i = 0; i < count; ++i) {
     const loom_serve_packed_span_t* span = &first_spans[i];
     const loom_serve_text_epoch_row_t* row = &rows[i];
+    const iree_host_size_t prefill_cap =
+        row->prefill_limit ? iree_min(row->input_count, row->prefill_limit)
+                           : row->input_count;
     const iree_host_size_t remaining_input =
-        row->input_count ? row->input_count - span->token_count : 0;
+        prefill_cap > span->token_count ? prefill_cap - span->token_count : 0;
     if (remaining_input) {
       ready[i] = (loom_serve_ready_span_t){remaining_input, 1};
-    } else {
+    } else if (!row->input_count || span->token_count == row->input_count) {
       const bool proposes = !row->input_count && row->output_count &&
                             options->draft_depth && span->token_count == width;
       const iree_host_size_t minimum_consumed =

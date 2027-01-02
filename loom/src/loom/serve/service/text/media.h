@@ -196,6 +196,15 @@ iree_status_t loom_serve_text_chat_media_identity_initialize(
     const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
     loom_serve_text_chat_media_identity_t* out_identity);
 
+// Captures the ordered identity of every projection completely contained in
+// [0, position). Sets *out_splits_media without allocating if any projection
+// begins before position and extends past it.
+iree_status_t loom_serve_text_chat_media_identity_initialize_prefix(
+    const loom_serve_text_chat_t* chat, iree_host_size_t position,
+    iree_allocator_t host_allocator,
+    loom_serve_text_chat_media_identity_t* out_identity,
+    bool* out_splits_media);
+
 // Copies an identity reference. Source and target may be released
 // independently.
 void loom_serve_text_chat_media_identity_retain(
@@ -214,6 +223,12 @@ bool loom_serve_text_chat_media_identity_equal_chat(
 // Compares complete ordered projection identities of two live requests.
 bool loom_serve_text_chat_media_equal(const loom_serve_text_chat_t* lhs,
                                       const loom_serve_text_chat_t* rhs);
+
+// Returns true if both requests have identical, complete projections in
+// [0, position) and neither has a projection straddling position.
+bool loom_serve_text_chat_media_equal_prefix(const loom_serve_text_chat_t* lhs,
+                                             const loom_serve_text_chat_t* rhs,
+                                             iree_host_size_t position);
 
 // Matches exactly the ordered projections before the rendered byte offset.
 // A marker crossing the boundary or newly introduced before it cannot match.
