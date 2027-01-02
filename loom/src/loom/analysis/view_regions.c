@@ -1544,6 +1544,145 @@ static iree_status_t loom_view_region_analyze_operand_access(
   return iree_ok_status();
 }
 
+// Single shared summary of an operation's write/interference effects used by
+// both forward memory analysis and bottom-up region/SCC prior-write summaries.
+typedef struct loom_view_op_effect_summary_t {
+  loom_trait_flags_t effective_traits;
+  loom_memory_space_mask_t call_write_spaces;
+  bool refined_unknown_call;
+  bool call_may_access_memory;
+  bool unknown_writes;
+} loom_view_op_effect_summary_t;
+
+static loom_view_op_effect_summary_t loom_view_region_classify_op_effects(
+    const loom_module_t* module, const loom_op_t* op,
+    const loom_op_vtable_t* vtable, loom_trait_flags_t traits) {
+  loom_view_op_effect_summary_t summary = {.effective_traits = traits};
+  if (!vtable) {
+    summary.unknown_writes = true;
+    return summary;
+  }
+  if (vtable->call_like &&
+      iree_any_bit_set(traits, LOOM_TRAIT_UNKNOWN_EFFECTS)) {
+    const loom_symbol_ref_t callee = loom_attr_as_symbol(
+        loom_op_attrs(op)[vtable->call_like->callee_attr_index]);
+    if (callee.module_id == 0) {
+      const loom_func_like_t function = loom_func_like_cast(
+          module, module->symbols.entries[callee.symbol_id].defining_op);
+      const loom_memory_space_mask_t write_spaces =
+          loom_callable_effects_written_memory_spaces(function);
+      if (!(write_spaces & (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN))) {
+        // This refines storage interference only. Reads and architectural
+        // state effects do not make the call pure or freely movable.
+        summary.effective_traits &= ~LOOM_TRAIT_UNKNOWN_EFFECTS;
+        summary.call_write_spaces = write_spaces;
+        summary.refined_unknown_call = true;
+        summary.call_may_access_memory =
+            loom_callable_effects_may_access_memory(function);
+      }
+    }
+  }
+  return summary;
+}
+
+typedef struct loom_view_region_write_summary_entry_t {
+  const loom_region_t* region;
+  loom_view_prior_write_state_t writes;
+} loom_view_region_write_summary_entry_t;
+
+// Memoized per-region write summaries computed bottom-up once per analysis so
+// nested structured/CFG loops never recursively rescan child regions.
+typedef struct loom_view_region_write_summary_map_t {
+  loom_view_region_write_summary_entry_t* entries;
+  iree_host_size_t capacity;
+  iree_host_size_t count;
+} loom_view_region_write_summary_map_t;
+
+static void loom_view_prior_write_state_merge(
+    loom_view_prior_write_state_t* dst,
+    const loom_view_prior_write_state_t* src) {
+  for (uint32_t i = 0; i < LOOM_VALUE_FACT_MEMORY_SPACE_COUNT_; ++i) {
+    dst->alias_types_by_memory_space[i] |= src->alias_types_by_memory_space[i];
+  }
+}
+
+static void loom_view_prior_write_state_add_spaces(
+    loom_view_prior_write_state_t* prior_writes,
+    loom_memory_space_mask_t spaces) {
+  if (spaces & (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN)) {
+    loom_view_prior_write_state_make_unknown(prior_writes);
+    return;
+  }
+  for (uint32_t i = 0; i < LOOM_VALUE_FACT_MEMORY_SPACE_COUNT_; ++i) {
+    if (spaces & (1u << i)) {
+      loom_view_prior_write_state_add(
+          prior_writes, LOOM_SCALAR_TYPE_NONE,
+          loom_view_region_overlapping_memory_spaces(
+              (loom_value_fact_memory_space_t)i));
+    }
+  }
+}
+
+static iree_host_size_t loom_view_region_hash_ptr(const loom_region_t* region) {
+  const uintptr_t x = (uintptr_t)region;
+  return (iree_host_size_t)((x >> 4) ^ (x >> 11) ^ (x >> 21));
+}
+
+static const loom_view_prior_write_state_t*
+loom_view_region_write_summary_lookup(
+    const loom_view_region_write_summary_map_t* map,
+    const loom_region_t* region) {
+  if (!map || !map->capacity || !region) {
+    return NULL;
+  }
+  const iree_host_size_t mask = map->capacity - 1;
+  iree_host_size_t slot = loom_view_region_hash_ptr(region) & mask;
+  while (map->entries[slot].region) {
+    if (map->entries[slot].region == region) {
+      return &map->entries[slot].writes;
+    }
+    slot = (slot + 1) & mask;
+  }
+  return NULL;
+}
+
+static iree_status_t loom_view_region_write_summary_insert(
+    iree_arena_allocator_t* arena, loom_view_region_write_summary_map_t* map,
+    const loom_region_t* region, const loom_view_prior_write_state_t* writes) {
+  if (map->capacity == 0 || (map->count + 1) * 2 > map->capacity) {
+    const iree_host_size_t new_capacity = map->capacity ? map->capacity * 2 : 16;
+    loom_view_region_write_summary_entry_t* new_entries = NULL;
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        arena, new_capacity, sizeof(*new_entries), (void**)&new_entries));
+    memset(new_entries, 0, new_capacity * sizeof(*new_entries));
+    const iree_host_size_t mask = new_capacity - 1;
+    for (iree_host_size_t i = 0; i < map->capacity; ++i) {
+      if (!map->entries[i].region) {
+        continue;
+      }
+      iree_host_size_t slot =
+          loom_view_region_hash_ptr(map->entries[i].region) & mask;
+      while (new_entries[slot].region) {
+        slot = (slot + 1) & mask;
+      }
+      new_entries[slot] = map->entries[i];
+    }
+    map->entries = new_entries;
+    map->capacity = new_capacity;
+  }
+  const iree_host_size_t mask = map->capacity - 1;
+  iree_host_size_t slot = loom_view_region_hash_ptr(region) & mask;
+  while (map->entries[slot].region && map->entries[slot].region != region) {
+    slot = (slot + 1) & mask;
+  }
+  if (!map->entries[slot].region) {
+    ++map->count;
+  }
+  map->entries[slot].region = region;
+  map->entries[slot].writes = *writes;
+  return iree_ok_status();
+}
+
 static iree_status_t loom_view_region_table_analyze_op_memory(
     loom_view_region_table_t* table, const loom_op_t* op,
     const loom_op_vtable_t* vtable, loom_trait_flags_t traits,
@@ -1562,32 +1701,20 @@ static iree_status_t loom_view_region_table_analyze_op_memory(
     return iree_ok_status();
   }
   if (phase == LOOM_VIEW_REGION_ANALYZE_MEMORY) {
-    if (vtable->call_like &&
-        iree_any_bit_set(traits, LOOM_TRAIT_UNKNOWN_EFFECTS)) {
-      const loom_module_t* module = table->expression_context->module;
-      const loom_symbol_ref_t callee = loom_attr_as_symbol(
-          loom_op_attrs(op)[vtable->call_like->callee_attr_index]);
-      if (callee.module_id == 0) {
-        const loom_func_like_t function = loom_func_like_cast(
-            module, module->symbols.entries[callee.symbol_id].defining_op);
-        const loom_memory_space_mask_t write_spaces =
-            loom_callable_effects_written_memory_spaces(function);
-        if (!(write_spaces & (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN))) {
-          // This refines storage interference only. Reads and architectural
-          // state effects do not make the call pure or freely movable.
-          traits &= ~LOOM_TRAIT_UNKNOWN_EFFECTS;
-          loom_view_region_add_write_spaces(table, write_spaces);
-          if (loom_callable_effects_may_access_memory(function)) {
-            const loom_value_id_t* operands = loom_op_const_operands(op);
-            for (uint16_t i = 0; i < op->operand_count; ++i) {
-              const loom_type_t type =
-                  loom_module_value_type(module, operands[i]);
-              if (loom_type_is_buffer(type) || loom_type_is_view(type)) {
-                IREE_RETURN_IF_ERROR(loom_view_region_analyze_operand_access(
-                    table, operands[i], LOOM_VIEW_ACCESS_READ,
-                    LOOM_SCALAR_TYPE_NONE, prior_writes));
-              }
-            }
+    const loom_module_t* module = table->expression_context->module;
+    const loom_view_op_effect_summary_t effects =
+        loom_view_region_classify_op_effects(module, op, vtable, traits);
+    traits = effects.effective_traits;
+    if (effects.refined_unknown_call) {
+      loom_view_region_add_write_spaces(table, effects.call_write_spaces);
+      if (effects.call_may_access_memory) {
+        const loom_value_id_t* operands = loom_op_const_operands(op);
+        for (uint16_t i = 0; i < op->operand_count; ++i) {
+          const loom_type_t type = loom_module_value_type(module, operands[i]);
+          if (loom_type_is_buffer(type) || loom_type_is_view(type)) {
+            IREE_RETURN_IF_ERROR(loom_view_region_analyze_operand_access(
+                table, operands[i], LOOM_VIEW_ACCESS_READ,
+                LOOM_SCALAR_TYPE_NONE, prior_writes));
           }
         }
       }
@@ -1947,30 +2074,6 @@ static bool loom_view_region_classify_join_arguments(
   return true;
 }
 
-static iree_status_t loom_view_region_collect_op_prior_writes(
-    loom_view_region_table_t* table, const loom_op_t* op,
-    loom_view_prior_write_state_t* prior_writes);
-
-static iree_status_t loom_view_region_collect_op_regions_prior_writes(
-    loom_view_region_table_t* table, const loom_op_t* op,
-    loom_view_prior_write_state_t* prior_writes) {
-  loom_region_t* const* regions = loom_op_regions(op);
-  for (uint8_t i = 0; i < op->region_count; ++i) {
-    if (!regions[i]) {
-      continue;
-    }
-    for (uint16_t b = 0; b < regions[i]->block_count; ++b) {
-      const loom_block_t* block = loom_region_const_block(regions[i], b);
-      const loom_op_t* child = NULL;
-      loom_block_for_each_op(block, child) {
-        IREE_RETURN_IF_ERROR(loom_view_region_collect_op_prior_writes(
-            table, child, prior_writes));
-      }
-    }
-  }
-  return iree_ok_status();
-}
-
 static iree_status_t loom_view_region_collect_operand_prior_write(
     loom_view_region_table_t* table, loom_value_id_t operand,
     loom_scalar_type_t alias_type,
@@ -2000,16 +2103,19 @@ static iree_status_t loom_view_region_collect_operand_prior_write(
   return iree_ok_status();
 }
 
-static iree_status_t loom_view_region_collect_op_prior_writes(
+static iree_status_t loom_view_region_summarize_op_direct_writes(
     loom_view_region_table_t* table, const loom_op_t* op,
     loom_view_prior_write_state_t* prior_writes) {
   const loom_module_t* module = table->expression_context->module;
   const loom_op_vtable_t* vtable = loom_op_vtable(module, op);
-  if (!vtable) {
+  const loom_view_op_effect_summary_t effects =
+      loom_view_region_classify_op_effects(
+          module, op, vtable, loom_op_effective_traits(module, op));
+  if (effects.unknown_writes) {
     loom_view_prior_write_state_make_unknown(prior_writes);
     return iree_ok_status();
   }
-  loom_trait_flags_t traits = loom_op_effective_traits(module, op);
+  loom_trait_flags_t traits = effects.effective_traits;
   const bool communication =
       loom_kernel_async_group_isa(op) || loom_kernel_async_wait_isa(op) ||
       loom_op_dialect_id(op->kind) == LOOM_DIALECT_CHANNEL;
@@ -2018,27 +2124,9 @@ static iree_status_t loom_view_region_collect_op_prior_writes(
     loom_view_prior_write_state_make_unknown(prior_writes);
     return iree_ok_status();
   }
-  if (vtable->call_like &&
-      iree_any_bit_set(traits, LOOM_TRAIT_UNKNOWN_EFFECTS)) {
-    const loom_symbol_ref_t callee = loom_attr_as_symbol(
-        loom_op_attrs(op)[vtable->call_like->callee_attr_index]);
-    if (callee.module_id == 0) {
-      const loom_func_like_t function = loom_func_like_cast(
-          module, module->symbols.entries[callee.symbol_id].defining_op);
-      const loom_memory_space_mask_t write_spaces =
-          loom_callable_effects_written_memory_spaces(function);
-      if (!(write_spaces & (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN))) {
-        traits &= ~LOOM_TRAIT_UNKNOWN_EFFECTS;
-        for (uint32_t i = 0; i < LOOM_VALUE_FACT_MEMORY_SPACE_COUNT_; ++i) {
-          if (write_spaces & (1u << i)) {
-            loom_view_prior_write_state_add(
-                prior_writes, LOOM_SCALAR_TYPE_NONE,
-                loom_view_region_overlapping_memory_spaces(
-                    (loom_value_fact_memory_space_t)i));
-          }
-        }
-      }
-    }
+  if (effects.refined_unknown_call) {
+    loom_view_prior_write_state_add_spaces(prior_writes,
+                                           effects.call_write_spaces);
   }
   if (iree_any_bit_set(traits, LOOM_TRAIT_UNKNOWN_EFFECTS)) {
     loom_view_prior_write_state_make_unknown(prior_writes);
@@ -2105,32 +2193,67 @@ static iree_status_t loom_view_region_collect_op_prior_writes(
   }
   if (!has_described_write &&
       iree_any_bit_set(traits, LOOM_TRAIT_WRITES_MEMORY)) {
-    const loom_memory_space_mask_t spaces =
-        loom_op_written_memory_spaces(op, traits);
-    if (spaces & (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN)) {
-      loom_view_prior_write_state_make_unknown(prior_writes);
-      return iree_ok_status();
-    }
-    for (uint32_t i = 0; i < LOOM_VALUE_FACT_MEMORY_SPACE_COUNT_; ++i) {
-      if (spaces & (1u << i)) {
-        loom_view_prior_write_state_add(
-            prior_writes, LOOM_SCALAR_TYPE_NONE,
-            loom_view_region_overlapping_memory_spaces(
-                (loom_value_fact_memory_space_t)i));
-      }
-    }
-  }
-  if (op->region_count != 0) {
-    return loom_view_region_collect_op_regions_prior_writes(table, op,
-                                                            prior_writes);
+    loom_view_prior_write_state_add_spaces(
+        prior_writes, loom_op_written_memory_spaces(op, traits));
   }
   return iree_ok_status();
 }
 
-static iree_status_t loom_view_region_collect_component_prior_writes(
-    loom_view_region_table_t* table, const loom_region_t* region,
-    const loom_cfg_graph_t* graph, uint16_t component,
+static void loom_view_region_merge_cached_child_writes(
+    const loom_view_region_write_summary_map_t* summaries, const loom_op_t* op,
     loom_view_prior_write_state_t* prior_writes) {
+  if (!op->region_count) {
+    return;
+  }
+  loom_region_t* const* regions = loom_op_regions(op);
+  for (uint8_t i = 0; i < op->region_count; ++i) {
+    if (!regions[i]) {
+      continue;
+    }
+    const loom_view_prior_write_state_t* child =
+        loom_view_region_write_summary_lookup(summaries, regions[i]);
+    if (child) {
+      loom_view_prior_write_state_merge(prior_writes, child);
+    } else {
+      IREE_ASSERT(false && "missing bottom-up region write summary");
+      loom_view_prior_write_state_make_unknown(prior_writes);
+    }
+  }
+}
+
+// Single bottom-up pass visiting every region and op at most once.
+static iree_status_t loom_view_region_compute_write_summaries(
+    loom_view_region_table_t* table, const loom_region_t* region,
+    loom_view_region_write_summary_map_t* summaries) {
+  if (!region || loom_view_region_write_summary_lookup(summaries, region)) {
+    return iree_ok_status();
+  }
+  loom_view_prior_write_state_t region_writes = {0};
+  for (uint16_t b = 0; b < region->block_count; ++b) {
+    const loom_block_t* block = loom_region_const_block(region, b);
+    const loom_op_t* op = NULL;
+    loom_block_for_each_op(block, op) {
+      if (op->region_count) {
+        loom_region_t* const* child_regions = loom_op_regions(op);
+        for (uint8_t i = 0; i < op->region_count; ++i) {
+          IREE_RETURN_IF_ERROR(loom_view_region_compute_write_summaries(
+              table, child_regions[i], summaries));
+        }
+      }
+      IREE_RETURN_IF_ERROR(loom_view_region_summarize_op_direct_writes(
+          table, op, &region_writes));
+      loom_view_region_merge_cached_child_writes(summaries, op, &region_writes);
+    }
+  }
+  return loom_view_region_write_summary_insert(
+      table->expression_context->arena, summaries, region, &region_writes);
+}
+
+static iree_status_t loom_view_region_collect_component_prior_writes(
+    loom_view_region_table_t* table,
+    const loom_view_region_write_summary_map_t* summaries,
+    const loom_region_t* region, const loom_cfg_graph_t* graph,
+    uint16_t component, loom_view_prior_write_state_t* prior_writes) {
   for (uint16_t b = 0; b < region->block_count; ++b) {
     if (!graph->blocks[b].reachable ||
         graph->blocks[b].component != component) {
@@ -2139,20 +2262,23 @@ static iree_status_t loom_view_region_collect_component_prior_writes(
     const loom_block_t* block = loom_region_const_block(region, b);
     const loom_op_t* op = NULL;
     loom_block_for_each_op(block, op) {
-      IREE_RETURN_IF_ERROR(
-          loom_view_region_collect_op_prior_writes(table, op, prior_writes));
+      IREE_RETURN_IF_ERROR(loom_view_region_summarize_op_direct_writes(
+          table, op, prior_writes));
+      loom_view_region_merge_cached_child_writes(summaries, op, prior_writes);
     }
   }
   return iree_ok_status();
 }
 
 static iree_status_t loom_view_region_table_analyze_region(
-    loom_view_region_table_t* table, const loom_region_t* region,
-    loom_view_region_analysis_phase_t phase, bool repeated,
-    loom_view_prior_write_state_t* prior_writes);
+    loom_view_region_table_t* table,
+    const loom_view_region_write_summary_map_t* summaries,
+    const loom_region_t* region, loom_view_region_analysis_phase_t phase,
+    bool repeated, loom_view_prior_write_state_t* prior_writes);
 
 static iree_status_t loom_view_region_table_analyze_op_tree(
-    loom_view_region_table_t* table, const loom_op_t* op,
+    loom_view_region_table_t* table,
+    const loom_view_region_write_summary_map_t* summaries, const loom_op_t* op,
     loom_view_region_analysis_phase_t phase, bool repeated,
     loom_view_prior_write_state_t* prior_writes) {
   const loom_op_vtable_t* vtable =
@@ -2184,39 +2310,28 @@ static iree_status_t loom_view_region_table_analyze_op_tree(
   if (op->region_count == 0) {
     return iree_ok_status();
   }
-  // At the outermost repetition, a write in any region can precede a read
-  // in any other (e.g. a while body before the next condition). Pre-collect
-  // exact write effects across the op's regions so read-only loops and loops
-  // writing only to disjoint memory spaces or alias types retain entry-content
-  // proofs for unaffected loads.
+  // At the outermost repetition, a write in any child region can precede a read
+  // in any other (e.g. a while body before the next condition). Merge the
+  // precomputed bottom-up summaries in O(region_count) without rescanning.
   const bool regions_repeat = repeated || !vtable || !vtable->region_branch;
-  if (regions_repeat && !repeated && phase == LOOM_VIEW_REGION_ANALYZE_MEMORY &&
-      loom_op_regions_have_write_effects(op)) {
-    IREE_RETURN_IF_ERROR(loom_view_region_collect_op_regions_prior_writes(
-        table, op, prior_writes));
+  if (regions_repeat && !repeated && phase == LOOM_VIEW_REGION_ANALYZE_MEMORY) {
+    loom_view_region_merge_cached_child_writes(summaries, op, prior_writes);
   }
   loom_region_t* const* regions = loom_op_regions(op);
   for (uint8_t i = 0; i < op->region_count; ++i) {
     if (regions[i]) {
       IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_region(
-          table, regions[i], phase, regions_repeat, prior_writes));
+          table, summaries, regions[i], phase, regions_repeat, prior_writes));
     }
   }
   return iree_ok_status();
 }
 
-static void loom_view_prior_write_state_merge(
-    loom_view_prior_write_state_t* dst,
-    const loom_view_prior_write_state_t* src) {
-  for (uint32_t i = 0; i < LOOM_VALUE_FACT_MEMORY_SPACE_COUNT_; ++i) {
-    dst->alias_types_by_memory_space[i] |= src->alias_types_by_memory_space[i];
-  }
-}
-
 static iree_status_t loom_view_region_table_analyze_region(
-    loom_view_region_table_t* table, const loom_region_t* region,
-    loom_view_region_analysis_phase_t phase, bool repeated,
-    loom_view_prior_write_state_t* prior_writes) {
+    loom_view_region_table_t* table,
+    const loom_view_region_write_summary_map_t* summaries,
+    const loom_region_t* region, loom_view_region_analysis_phase_t phase,
+    bool repeated, loom_view_prior_write_state_t* prior_writes) {
   if (!region) {
     return iree_ok_status();
   }
@@ -2305,11 +2420,16 @@ static iree_status_t loom_view_region_table_analyze_region(
             }
           }
           IREE_RETURN_IF_ERROR(loom_view_region_collect_component_prior_writes(
-              table, region, graph, component, &scc_in));
+              table, summaries, region, graph, component, &scc_in));
           component_in[component] = scc_in;
         }
-        block_writes = component < region->block_count ? component_in[component]
-                                                       : entry_writes;
+        IREE_ASSERT(component < region->block_count);
+        if (component < region->block_count) {
+          block_writes = component_in[component];
+        } else {
+          block_writes = entry_writes;
+          loom_view_prior_write_state_make_unknown(&block_writes);
+        }
       } else if (block_index == 0) {
         block_writes = entry_writes;
       } else {
@@ -2353,7 +2473,7 @@ static iree_status_t loom_view_region_table_analyze_region(
     const loom_op_t* op = NULL;
     loom_block_for_each_op(block, op) {
       IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_op_tree(
-          table, op, phase, block_repeated, active_prior_writes));
+          table, summaries, op, phase, block_repeated, active_prior_writes));
     }
     if (track_per_block) {
       block_out[block_index] = block_writes;
@@ -2374,18 +2494,21 @@ iree_status_t loom_view_region_table_analyze(loom_view_region_table_t* table) {
   // leaving demand-only queries free to construct just the views they use.
   IREE_RETURN_IF_ERROR(
       loom_view_region_table_reserve(table, table->view_count));
+  loom_view_region_write_summary_map_t summaries = {0};
+  IREE_RETURN_IF_ERROR(loom_view_region_compute_write_summaries(
+      table, table->value_domain->region, &summaries));
   loom_view_prior_write_state_t prior_writes = {0};
   IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_region(
-      table, table->value_domain->region, LOOM_VIEW_REGION_ANALYZE_MEMORY,
-      false, &prior_writes));
+      table, &summaries, table->value_domain->region,
+      LOOM_VIEW_REGION_ANALYZE_MEMORY, false, &prior_writes));
   if (table->relocation) {
     loom_view_region_analyze_buffer_type_uses(table);
   }
   if (table->varying_root_write_memory_spaces) {
     table->varying_root_write_memory_spaces = 0;
     IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_region(
-        table, table->value_domain->region, LOOM_VIEW_REGION_ANALYZE_STABILITY,
-        false, &prior_writes));
+        table, &summaries, table->value_domain->region,
+        LOOM_VIEW_REGION_ANALYZE_STABILITY, false, &prior_writes));
   }
   return iree_ok_status();
 }
