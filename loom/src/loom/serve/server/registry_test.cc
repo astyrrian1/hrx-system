@@ -392,4 +392,135 @@ TEST(RegistryAdmissionTest, NativeRecognitionUsesTypedAdmissionPolicy) {
   IREE_EXPECT_OK(loom_serve_registry_free(registry));
 }
 
+TEST(RegistryReleaseTest, HandlesNullTelemetryPointersOnReleaseAndFree) {
+  struct FakeState {
+    loom_service_telemetry_counters_t counters = {};
+    loom_service_telemetry_latency_t latency = {};
+    const loom_service_telemetry_counters_t* counters_ptr = nullptr;
+    const loom_service_telemetry_latency_t* latency_ptr = nullptr;
+    int retire_calls = 0;
+    bool retired = false;
+    bool destroyed = false;
+  };
+  static const loom_runtime_service_vtable_t kIdleVtable = {
+      .set_observer = [](void*, loom_runtime_wake_callback_t) {},
+      .has_requests = [](void*) { return false; },
+      .is_pending = [](void*) { return false; },
+      .is_active = [](void*) { return false; },
+      .advance =
+          [](void*, loom_runtime_service_flags_t, bool* out_progress) {
+            *out_progress = false;
+            return iree_ok_status();
+          },
+  };
+  const struct Case {
+    const char* name;
+    bool with_counters;
+    bool with_latency;
+  } cases[] = {
+      {"null-both", false, false},
+      {"null-latency", true, false},
+      {"null-counters", false, true},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    FakeState state;
+    state.counters.completed = 7u;
+    state.latency.first_output.sum_ns = 1234u;
+    state.counters_ptr = tc.with_counters ? &state.counters : nullptr;
+    state.latency_ptr = tc.with_latency ? &state.latency : nullptr;
+    const loom_serve_registration_factory_t factory = {
+        .self = &state,
+        .kinds = 1u << LOOM_SERVICE_KIND_EMBEDDING,
+        .device_names = {2, kDeviceNames},
+        .pool_count = 1,
+        .pools = kPools,
+        .create =
+            [](void* self, const loom_serve_model_configuration_t*,
+               loom_runtime_wake_callback_t, loom_runtime_telemetry_stream_t*,
+               iree_allocator_t, loom_serve_registration_t* out_registration) {
+              *out_registration = {
+                  .self = self,
+                  .prepare =
+                      [](void* reg_self, loom_serve_registration_prepare_flags_t,
+                         bool* out_complete, loom_serve_service_t* out_service,
+                         loom_runtime_compilation_report_t*) {
+                        auto* s = static_cast<FakeState*>(reg_self);
+                        *out_complete = true;
+                        *out_service = {
+                            .name = IREE_SV("vectors"),
+                            .runtime = {.self = s, .vtable = &kIdleVtable},
+                            .kind = LOOM_SERVICE_KIND_EMBEDDING,
+                            .telemetry = {.counters = s->counters_ptr,
+                                          .latency = s->latency_ptr},
+                        };
+                        return iree_ok_status();
+                      },
+                  .retire =
+                      [](void* reg_self, bool* out_complete) {
+                        auto* s = static_cast<FakeState*>(reg_self);
+                        *out_complete = s->retire_calls++ > 0;
+                        s->retired = *out_complete;
+                        return iree_ok_status();
+                      },
+                  .destroy =
+                      [](void* reg_self) {
+                        static_cast<FakeState*>(reg_self)->destroyed = true;
+                      },
+              };
+              return iree_ok_status();
+            },
+    };
+    iree::testing::TempFilePath path{"null_telemetry", ".json"};
+    ASSERT_TRUE(path);
+    const std::string document =
+        R"({"name":"vectors","admission":"open","device":"first",)"
+        R"("definition":{"kind":"embedding","assets":"weights",)"
+        R"("prepare":"boot.loombc","control":"run.loom","sources":["library/kernel.loombc"]}})";
+    IREE_ASSERT_OK(iree_io_file_contents_write(
+        path.path_view(),
+        iree_make_const_byte_span(document.data(), document.size()),
+        iree_allocator_system()));
+    loom_serve_model_configuration_t configuration = {};
+    IREE_ASSERT_OK(loom_serve_model_configuration_load(
+        path.path_view(), iree_string_view_empty(), iree_allocator_system(),
+        &configuration));
+    EXPECT_TRUE(path.Remove());
+    loom_serve_registry_t* registry = nullptr;
+    IREE_ASSERT_OK(loom_serve_registry_allocate(
+        0, nullptr, 1, factory, iree_allocator_system(), &registry));
+    iree_host_size_t index = IREE_HOST_SIZE_MAX;
+    IREE_ASSERT_OK(
+        loom_serve_registry_register(registry, &configuration, &index));
+    bool progress = false;
+    // DECLARED -> PREPARING -> READY
+    IREE_ASSERT_OK(loom_serve_registry_advance(registry, index, {}, &progress));
+    IREE_ASSERT_OK(loom_serve_registry_advance(registry, index, {}, &progress));
+    ASSERT_EQ(loom_serve_registry_at(registry, index)->phase,
+              LOOM_SERVE_REGISTRATION_READY);
+    // READY -> RETIRING invokes loom_serve_registry_release_service().
+    IREE_ASSERT_OK(loom_serve_registry_remove(
+        loom_serve_registry_at(registry, index), LOOM_SERVE_REMOVAL_DRAIN));
+    IREE_ASSERT_OK(loom_serve_registry_advance(registry, index, {}, &progress));
+    const auto* model = loom_serve_registry_at(registry, index);
+    ASSERT_EQ(model->phase, LOOM_SERVE_REGISTRATION_RETIRING);
+    EXPECT_EQ(model->counters.completed, tc.with_counters ? 7u : 0u);
+    EXPECT_EQ(model->latency.first_output.sum_ns,
+              tc.with_latency ? 1234u : 0u);
+    // RETIRING -> destroyed & removed
+    IREE_ASSERT_OK(loom_serve_registry_advance(registry, index, {}, &progress));
+    EXPECT_TRUE(state.retired);
+    EXPECT_TRUE(state.destroyed);
+    EXPECT_EQ(loom_serve_registry_count(registry), 0u);
+    loom_service_telemetry_counters_t totals = {};
+    EXPECT_TRUE(loom_serve_registry_counters(registry, &totals));
+    EXPECT_EQ(totals.completed, tc.with_counters ? 7u : 0u);
+    loom_service_telemetry_latency_t latency_totals = {};
+    EXPECT_TRUE(loom_serve_registry_latency(registry, &latency_totals));
+    EXPECT_EQ(latency_totals.first_output.sum_ns,
+              tc.with_latency ? 1234u : 0u);
+    IREE_EXPECT_OK(loom_serve_registry_free(registry));
+  }
+}
+
 }  // namespace
