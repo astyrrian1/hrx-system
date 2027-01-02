@@ -572,6 +572,7 @@ static void loom_serve_speech_finish(loom_serve_speech_service_t* service,
   row->phase = SPEECH_ROW_EMPTY;
   row->last_block = false;
   row->has_audio = false;
+  row->has_pending_tap = false;
   row->frame_count = 0;
   row->admission_start = 0;
   row->ready_start = 0;
@@ -1167,6 +1168,7 @@ static void loom_serve_speech_admission_error(
   switch (iree_status_code(status)) {
     case IREE_STATUS_INVALID_ARGUMENT:
     case IREE_STATUS_OUT_OF_RANGE:
+    case IREE_STATUS_FAILED_PRECONDITION:
       break;
     case IREE_STATUS_NOT_FOUND:
       response_status = LOOM_SERVE_HTTP_STATUS_NOT_FOUND;
@@ -1346,8 +1348,9 @@ static void loom_serve_speech_accept(void* self, loom_serve_http_claim_t* claim,
                   LOOM_SERVE_SPEECH_TAP24_DIM,
                   LOOM_SERVE_SPEECH_TAP24_DTYPE_F32, &capture, &span_index,
                   &tap_meta)
-            : iree_make_status(IREE_STATUS_NOT_FOUND,
-                               "tap store not configured");
+            : iree_make_status(
+                  IREE_STATUS_UNIMPLEMENTED,
+                  "tap store disabled; start server with --tap_store_mb > 0");
     if (iree_status_is_ok(tap_status)) {
       const iree_hal_buffer_ref_t span_ref =
           loom_serve_text_capture_span(capture, span_index);
@@ -1376,15 +1379,11 @@ static void loom_serve_speech_accept(void* self, loom_serve_http_claim_t* claim,
             pending.job.request.conditioning.tap_capture);
         memset(&pending.job.request.conditioning, 0,
                sizeof(pending.job.request.conditioning));
-        if (!pending.job.request.tap_optional) {
-          loom_serve_speech_job_deinitialize(service, &pending.job);
-          loom_serve_speech_admission_error(service, claim, &pending.job,
-                                            LOOM_SERVICE_WORK_DECLINED,
-                                            tap_status);
-          return;
-        }
-        iree_status_ignore(tap_status);
-        pending.job.request.profile.tap_status = "miss-fallback";
+        loom_serve_speech_job_deinitialize(service, &pending.job);
+        loom_serve_speech_admission_error(service, claim, &pending.job,
+                                          LOOM_SERVICE_WORK_DECLINED,
+                                          tap_status);
+        return;
       }
     } else if (iree_status_is_not_found(tap_status)) {
       iree_status_ignore(tap_status);
@@ -1399,17 +1398,10 @@ static void loom_serve_speech_accept(void* self, loom_serve_http_claim_t* claim,
              sizeof(pending.job.request.conditioning));
       pending.job.request.profile.tap_status = "miss-fallback";
     } else {
-      if (!pending.job.request.tap_optional) {
-        loom_serve_speech_job_deinitialize(service, &pending.job);
-        loom_serve_speech_admission_error(service, claim, &pending.job,
-                                          LOOM_SERVICE_WORK_DECLINED,
-                                          tap_status);
-        return;
-      }
-      iree_status_ignore(tap_status);
-      memset(&pending.job.request.conditioning, 0,
-             sizeof(pending.job.request.conditioning));
-      pending.job.request.profile.tap_status = "miss-fallback";
+      loom_serve_speech_job_deinitialize(service, &pending.job);
+      loom_serve_speech_admission_error(service, claim, &pending.job,
+                                        LOOM_SERVICE_WORK_DECLINED, tap_status);
+      return;
     }
   }
   iree_status_t status = loom_serve_speech_voice_registry_capture(

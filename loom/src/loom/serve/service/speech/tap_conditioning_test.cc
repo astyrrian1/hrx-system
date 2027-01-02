@@ -43,27 +43,26 @@ iree_status_t TrackingAllocatorCtl(void* self,
   auto* state = static_cast<TrackingAllocatorState*>(self);
   const iree_allocator_t system_allocator = iree_allocator_system();
   if (command == IREE_ALLOCATOR_COMMAND_FREE) {
+    std::lock_guard<std::mutex> lock(state->mutex);
     void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
     iree_status_t status =
         system_allocator.ctl(system_allocator.self, command, params, inout_ptr);
     if (iree_status_is_ok(status) && old_ptr) {
-      iree_host_size_t size = 0;
-      {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        auto it = state->sizes.find(old_ptr);
-        if (it != state->sizes.end()) {
-          size = it->second;
-          state->sizes.erase(it);
-        }
+      auto it = state->sizes.find(old_ptr);
+      EXPECT_NE(it, state->sizes.end()) << "Untracked or double FREE";
+      if (it != state->sizes.end()) {
+        const iree_host_size_t size = it->second;
+        state->sizes.erase(it);
+        state->live_allocs.fetch_sub(1);
+        state->live_bytes.fetch_sub(static_cast<int64_t>(size));
       }
-      state->live_allocs.fetch_sub(1);
-      state->live_bytes.fetch_sub(static_cast<int64_t>(size));
     }
     return status;
   }
   if (command == IREE_ALLOCATOR_COMMAND_MALLOC ||
       command == IREE_ALLOCATOR_COMMAND_CALLOC ||
       command == IREE_ALLOCATOR_COMMAND_REALLOC) {
+    std::lock_guard<std::mutex> lock(state->mutex);
     const auto* alloc_params =
         static_cast<const iree_allocator_alloc_params_t*>(params);
     void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
@@ -76,19 +75,17 @@ iree_status_t TrackingAllocatorCtl(void* self,
           (command == IREE_ALLOCATOR_COMMAND_REALLOC && old_ptr != nullptr);
       iree_host_size_t old_size = 0;
       bool removed = false;
-      {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (was_present) {
-          auto it = state->sizes.find(old_ptr);
-          if (it != state->sizes.end()) {
-            old_size = it->second;
-            state->sizes.erase(it);
-            removed = true;
-          }
+      if (was_present) {
+        auto it = state->sizes.find(old_ptr);
+        EXPECT_NE(it, state->sizes.end()) << "Untracked REALLOC source pointer";
+        if (it != state->sizes.end()) {
+          old_size = it->second;
+          state->sizes.erase(it);
+          removed = true;
         }
-        if (new_ptr != nullptr) {
-          state->sizes[new_ptr] = new_size;
-        }
+      }
+      if (new_ptr != nullptr) {
+        state->sizes[new_ptr] = new_size;
       }
       if (new_ptr != nullptr && !removed) {
         state->live_allocs.fetch_add(1);

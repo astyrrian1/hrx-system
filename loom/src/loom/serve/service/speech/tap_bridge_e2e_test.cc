@@ -76,27 +76,26 @@ iree_status_t TrackingAllocatorCtl(void* self,
   auto* state = static_cast<TrackingAllocatorState*>(self);
   const iree_allocator_t system_allocator = iree_allocator_system();
   if (command == IREE_ALLOCATOR_COMMAND_FREE) {
+    std::lock_guard<std::mutex> lock(state->mutex);
     void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
     iree_status_t status =
         system_allocator.ctl(system_allocator.self, command, params, inout_ptr);
     if (iree_status_is_ok(status) && old_ptr) {
-      iree_host_size_t size = 0;
-      {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        auto it = state->sizes.find(old_ptr);
-        if (it != state->sizes.end()) {
-          size = it->second;
-          state->sizes.erase(it);
-        }
+      auto it = state->sizes.find(old_ptr);
+      EXPECT_NE(it, state->sizes.end()) << "Untracked or double FREE";
+      if (it != state->sizes.end()) {
+        const iree_host_size_t size = it->second;
+        state->sizes.erase(it);
+        state->live_allocs.fetch_sub(1);
+        state->live_bytes.fetch_sub(static_cast<int64_t>(size));
       }
-      state->live_allocs.fetch_sub(1);
-      state->live_bytes.fetch_sub(static_cast<int64_t>(size));
     }
     return status;
   }
   if (command == IREE_ALLOCATOR_COMMAND_MALLOC ||
       command == IREE_ALLOCATOR_COMMAND_CALLOC ||
       command == IREE_ALLOCATOR_COMMAND_REALLOC) {
+    std::lock_guard<std::mutex> lock(state->mutex);
     const auto* alloc_params =
         static_cast<const iree_allocator_alloc_params_t*>(params);
     void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
@@ -109,19 +108,17 @@ iree_status_t TrackingAllocatorCtl(void* self,
           (command == IREE_ALLOCATOR_COMMAND_REALLOC && old_ptr != nullptr);
       iree_host_size_t old_size = 0;
       bool removed = false;
-      {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        if (was_present) {
-          auto it = state->sizes.find(old_ptr);
-          if (it != state->sizes.end()) {
-            old_size = it->second;
-            state->sizes.erase(it);
-            removed = true;
-          }
+      if (was_present) {
+        auto it = state->sizes.find(old_ptr);
+        EXPECT_NE(it, state->sizes.end()) << "Untracked REALLOC source pointer";
+        if (it != state->sizes.end()) {
+          old_size = it->second;
+          state->sizes.erase(it);
+          removed = true;
         }
-        if (new_ptr != nullptr) {
-          state->sizes[new_ptr] = new_size;
-        }
+      }
+      if (new_ptr != nullptr) {
+        state->sizes[new_ptr] = new_size;
       }
       if (new_ptr != nullptr && !removed) {
         state->live_allocs.fetch_add(1);
@@ -749,9 +746,11 @@ TEST_F(TapBridgeE2ETest, ZeroLeaksAfterTeardown) {
 
 namespace {
 
-std::vector<uint32_t> DecodeHttpPcmWords(const std::string& response) {
+std::vector<int16_t> DecodeHttpPcmSamples(const std::string& response) {
   const size_t hdr_end = response.find("\r\n\r\n");
-  if (hdr_end == std::string::npos) return {};
+  if (hdr_end == std::string::npos) {
+    return {};
+  }
   std::string body = response.substr(hdr_end + 4);
   if (response.find("Transfer-Encoding: chunked") != std::string::npos ||
       response.find("transfer-encoding: chunked") != std::string::npos) {
@@ -759,21 +758,29 @@ std::vector<uint32_t> DecodeHttpPcmWords(const std::string& response) {
     size_t pos = 0;
     while (pos < body.size()) {
       const size_t line_end = body.find("\r\n", pos);
-      if (line_end == std::string::npos) break;
+      if (line_end == std::string::npos) {
+        break;
+      }
       const size_t len =
           std::stoul(body.substr(pos, line_end - pos), nullptr, 16);
       pos = line_end + 2;
-      if (len == 0) break;
+      if (len == 0) {
+        break;
+      }
+      if (pos + len > body.size()) {
+        break;
+      }
       decoded.append(body, pos, len);
       pos += len + 2;
     }
     body.swap(decoded);
   }
-  // Speech HTTP emits PCM16 little-endian samples scaled from F32 words.
-  // Verify exact raw response byte availability and convert for checks.
-  std::vector<uint32_t> out(body.size() / 4);
+  if ((body.size() % sizeof(int16_t)) != 0) {
+    return {};
+  }
+  std::vector<int16_t> out(body.size() / sizeof(int16_t));
   if (!out.empty()) {
-    memcpy(out.data(), body.data(), out.size() * 4);
+    memcpy(out.data(), body.data(), out.size() * sizeof(int16_t));
   }
   return out;
 }
@@ -810,8 +817,7 @@ TEST_F(TapBridgeE2ETest, HttpSpeechTapStoreHitFallbackNotFoundAndConflict) {
   IREE_ASSERT_OK(loom_serve_tap_store_put(
       tap_store_, iree_time_now(), sink_ctx_.retained_capture, 0, &meta, tap_id,
       sizeof(tap_id)));
-  loom_serve_text_capture_release(sink_ctx_.retained_capture);
-  sink_ctx_.retained_capture = nullptr;
+  // Retained until metadata-mismatch test finishes.
 
   auto send_speech = [&](const std::vector<std::string>& bodies) {
     std::vector<std::string> responses(bodies.size());
@@ -848,7 +854,9 @@ TEST_F(TapBridgeE2ETest, HttpSpeechTapStoreHitFallbackNotFoundAndConflict) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     }
-    for (auto& t : threads) t.join();
+    for (auto& t : threads) {
+      t.join();
+    }
     return responses;
   };
 
@@ -870,7 +878,16 @@ TEST_F(TapBridgeE2ETest, HttpSpeechTapStoreHitFallbackNotFoundAndConflict) {
     ASSERT_EQ(r[0].find("HTTP/1.1 200 "), 0u) << r[0];
     EXPECT_NE(r[0].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos)
         << r[0];
-    EXPECT_FALSE(DecodeHttpPcmWords(r[0]).empty());
+    const std::vector<int16_t> pcm = DecodeHttpPcmSamples(r[0]);
+    const size_t expected_samples = kTapHeaderWords + tokens.size() * kTapDim;
+    ASSERT_EQ(pcm.size(), expected_samples);
+    size_t nonzero = 0;
+    for (int16_t sample : pcm) {
+      if (sample != 0) {
+        ++nonzero;
+      }
+    }
+    EXPECT_GT(nonzero, tokens.size() * kTapDim / 2);
   }
   // 3. Unknown tap_id with tap_optional:true falls back cleanly.
   {
@@ -909,6 +926,70 @@ TEST_F(TapBridgeE2ETest, HttpSpeechTapStoreHitFallbackNotFoundAndConflict) {
     ASSERT_EQ(r[1].find("HTTP/1.1 200 "), 0u) << r[1];
     EXPECT_NE(r[0].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos);
     EXPECT_NE(r[1].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos);
+  }
+  // 7. Metadata mismatch (wrong layer) with tap_optional:true returns 400
+  //    instead of silently falling back to miss-fallback.
+  {
+    loom_serve_tap_metadata_t bad_meta = meta;
+    bad_meta.layer = kTapLayer + 1u;
+    char bad_tap_id[LOOM_SERVE_TAP_ID_MAX_BYTES] = {};
+    IREE_ASSERT_OK(loom_serve_tap_store_put(
+        tap_store_, iree_time_now(), sink_ctx_.retained_capture, 0, &bad_meta,
+        bad_tap_id, sizeof(bad_tap_id)));
+    loom_serve_text_capture_release(sink_ctx_.retained_capture);
+    sink_ctx_.retained_capture = nullptr;
+    const std::string body =
+        std::string(
+            R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm","tap_optional":true,"tap_id":")") +
+        bad_tap_id + R"("})";
+    const auto r = send_speech({body});
+    ASSERT_EQ(r[0].find("HTTP/1.1 400 "), 0u) << r[0];
+    EXPECT_EQ(r[0].find("X-Loom-Tap-Status: miss-fallback"), std::string::npos)
+        << r[0];
+  }
+  // 8. Disabled tap store returns 501 even when tap_optional:true.
+  {
+    const loom_serve_speech_service_options_t no_tap_opts = {
+        .name = IREE_SV("tap-speech-disabled"),
+        .pending_capacity = 4,
+        .tap_store = nullptr,
+    };
+    loom_serve_speech_service_t* disabled_svc = nullptr;
+    IREE_ASSERT_OK(loom_serve_speech_service_allocate(
+        host_, loom_serve_speech_model_generator(speech_model_), &no_tap_opts,
+        nullptr, allocator_, &disabled_svc));
+    auto disabled_iface = loom_serve_speech_service_interface(disabled_svc);
+    disabled_iface.runtime.vtable->set_observer(
+        disabled_iface.runtime.self, {.wake = NoopWake, .user_data = nullptr});
+    std::string resp;
+    std::thread client_thread([&] {
+      const std::string req_str = BuildSpeechHttpRequest(
+          R"({"model":"tap-speech-disabled","input":"hi","voice":"default","response_format":"pcm","tap_optional":true,"tap_id":"tap_00000000000000000000000000000000"})");
+      loom_serve::testing::TcpClient client;
+      iree_status_t st =
+          client.Connect(loom_serve_http_listener_address(listener_));
+      if (iree_status_is_ok(st)) {
+        st = client.Send(iree_make_string_view(req_str.data(), req_str.size()));
+      }
+      if (iree_status_is_ok(st)) {
+        st = client.ReadToEnd(&resp);
+      }
+      IREE_EXPECT_OK(st);
+    });
+    for (int iter = 0; iter < 5000 && resp.empty(); ++iter) {
+      if (auto* claim = loom_serve_http_server_take_request(server_)) {
+        disabled_iface.http.accept(disabled_iface.http.self, claim, 0);
+      }
+      bool p = false;
+      IREE_EXPECT_OK(disabled_iface.runtime.vtable->advance(
+          disabled_iface.runtime.self, 0, &p));
+      if (!p) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    client_thread.join();
+    loom_serve_speech_service_free(disabled_svc);
+    ASSERT_EQ(resp.find("HTTP/1.1 501 "), 0u) << resp;
   }
 }
 
