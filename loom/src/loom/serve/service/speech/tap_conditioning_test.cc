@@ -8,6 +8,8 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <cstdint>
 #include <cstring>
 
@@ -29,6 +31,8 @@
 namespace {
 
 struct TrackingAllocatorState {
+  std::mutex mutex;
+  std::unordered_map<void*, iree_host_size_t> sizes;
   std::atomic<int64_t> live_allocs{0};
   std::atomic<int64_t> live_bytes{0};
 };
@@ -37,62 +41,68 @@ iree_status_t TrackingAllocatorCtl(void* self,
                                    iree_allocator_command_t command,
                                    const void* params, void** inout_ptr) {
   auto* state = static_cast<TrackingAllocatorState*>(self);
-  if (command == IREE_ALLOCATOR_COMMAND_MALLOC ||
-      command == IREE_ALLOCATOR_COMMAND_CALLOC) {
-    const auto* alloc_params =
-        static_cast<const iree_allocator_alloc_params_t*>(params);
-    const iree_host_size_t size = alloc_params->byte_length;
-    auto* block =
-        static_cast<uint8_t*>(malloc(sizeof(iree_host_size_t) + size));
-    if (!block) {
-      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED);
-    }
-    memcpy(block, &size, sizeof(size));
-    if (command == IREE_ALLOCATOR_COMMAND_CALLOC) {
-      memset(block + sizeof(iree_host_size_t), 0, size);
-    }
-    state->live_allocs.fetch_add(1);
-    state->live_bytes.fetch_add(static_cast<int64_t>(size));
-    *inout_ptr = block + sizeof(iree_host_size_t);
-    return iree_ok_status();
-  }
+  const iree_allocator_t system_allocator = iree_allocator_system();
   if (command == IREE_ALLOCATOR_COMMAND_FREE) {
-    if (!*inout_ptr) {
-      return iree_ok_status();
+    void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
+    iree_status_t status =
+        system_allocator.ctl(system_allocator.self, command, params, inout_ptr);
+    if (iree_status_is_ok(status) && old_ptr) {
+      iree_host_size_t size = 0;
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto it = state->sizes.find(old_ptr);
+        if (it != state->sizes.end()) {
+          size = it->second;
+          state->sizes.erase(it);
+        }
+      }
+      state->live_allocs.fetch_sub(1);
+      state->live_bytes.fetch_sub(static_cast<int64_t>(size));
     }
-    auto* block = static_cast<uint8_t*>(*inout_ptr) - sizeof(iree_host_size_t);
-    iree_host_size_t size = 0;
-    memcpy(&size, block, sizeof(size));
-    free(block);
-    *inout_ptr = nullptr;
-    state->live_allocs.fetch_sub(1);
-    state->live_bytes.fetch_sub(static_cast<int64_t>(size));
-    return iree_ok_status();
+    return status;
   }
-  if (command == IREE_ALLOCATOR_COMMAND_REALLOC) {
+  if (command == IREE_ALLOCATOR_COMMAND_MALLOC ||
+      command == IREE_ALLOCATOR_COMMAND_CALLOC ||
+      command == IREE_ALLOCATOR_COMMAND_REALLOC) {
     const auto* alloc_params =
         static_cast<const iree_allocator_alloc_params_t*>(params);
+    void* old_ptr = inout_ptr ? *inout_ptr : nullptr;
     const iree_host_size_t new_size = alloc_params->byte_length;
-    if (!*inout_ptr) {
-      return TrackingAllocatorCtl(self, IREE_ALLOCATOR_COMMAND_MALLOC, params,
-                                  inout_ptr);
+    iree_status_t status =
+        system_allocator.ctl(system_allocator.self, command, params, inout_ptr);
+    if (iree_status_is_ok(status)) {
+      void* new_ptr = inout_ptr ? *inout_ptr : nullptr;
+      const bool was_present =
+          (command == IREE_ALLOCATOR_COMMAND_REALLOC && old_ptr != nullptr);
+      iree_host_size_t old_size = 0;
+      bool removed = false;
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (was_present) {
+          auto it = state->sizes.find(old_ptr);
+          if (it != state->sizes.end()) {
+            old_size = it->second;
+            state->sizes.erase(it);
+            removed = true;
+          }
+        }
+        if (new_ptr != nullptr) {
+          state->sizes[new_ptr] = new_size;
+        }
+      }
+      if (new_ptr != nullptr && !removed) {
+        state->live_allocs.fetch_add(1);
+      } else if (new_ptr == nullptr && removed) {
+        state->live_allocs.fetch_sub(1);
+      }
+      const int64_t delta =
+          (new_ptr != nullptr ? static_cast<int64_t>(new_size) : 0) -
+          static_cast<int64_t>(old_size);
+      state->live_bytes.fetch_add(delta);
     }
-    auto* old_block =
-        static_cast<uint8_t*>(*inout_ptr) - sizeof(iree_host_size_t);
-    iree_host_size_t old_size = 0;
-    memcpy(&old_size, old_block, sizeof(old_size));
-    auto* new_block = static_cast<uint8_t*>(
-        realloc(old_block, sizeof(iree_host_size_t) + new_size));
-    if (!new_block) {
-      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED);
-    }
-    memcpy(new_block, &new_size, sizeof(new_size));
-    state->live_bytes.fetch_add(static_cast<int64_t>(new_size) -
-                                static_cast<int64_t>(old_size));
-    *inout_ptr = new_block + sizeof(iree_host_size_t);
-    return iree_ok_status();
+    return status;
   }
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+  return system_allocator.ctl(system_allocator.self, command, params, inout_ptr);
 }
 
 iree_allocator_t MakeTrackingAllocator(TrackingAllocatorState* state) {
