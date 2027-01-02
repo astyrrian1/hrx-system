@@ -4,6 +4,10 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <fstream>
+#include <sstream>
+#include <vector>
+
 #include "loom/runtime/testing/worker_gate.h"
 #include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/text/lifecycle.h"
@@ -430,11 +434,79 @@ TEST_F(AdmissionServiceTest, StopRetiresBorrowedTailPreparation) {
 
 class TapAdmissionServiceTest : public SourceTextServiceTest {
  protected:
+  bool NeedsStandaloneModel() const override { return false; }
+
   void SetUp() override {
     SourceTextServiceTest::SetUp();
-    IREE_ASSERT_OK(
-        loom_serve_tap_store_create(&tap_options_, iree_allocator_system(),
-                                    &tap_store_));
+    // Clone fixture control.loom and emit one 4-byte F32 record per input token
+    // so generative tap_capture satisfies (token_count * dim * sizeof(float)).
+    std::ifstream in(directory_ + "/control.loom");
+    std::stringstream buf;
+    buf << in.rdbuf();
+    std::string ctrl = buf.str();
+    const std::string old_fn_marker =
+        "func.def public @capture_epoch(%state: buffer, %count: i32, %plan: buffer) -> (buffer) {";
+    const size_t fn_pos = ctrl.find(old_fn_marker);
+    ASSERT_NE(fn_pos, std::string::npos);
+    const size_t fn_end = ctrl.find("\nfunc.def @plan_capacity", fn_pos);
+    ASSERT_NE(fn_end, std::string::npos);
+    const std::string new_fn =
+        "func.def public @capture_epoch(%state: buffer, %count: i32, %plan: buffer) -> (buffer) {\n"
+        "  %origin = index.constant 0 : offset\n"
+        "  %c0 = index.constant 0 : index\n"
+        "  %c1 = index.constant 1 : index\n"
+        "  %bounded = scalar.assume %count [range(%count, 1, 2147483647)] : i32\n"
+        "  %spans = index.cast %bounded : i32 to index\n"
+        "  %plan_extent = func.call @plan_capacity(%plan) : (buffer) -> (index)\n"
+        "  %requests = buffer.view %plan[%origin] : buffer -> view<[%plan_extent]x9xi32>\n"
+        "  %zero_i64 = scalar.constant 0 : i64\n"
+        "  %total_init = scf.for %i = [%c0 to %spans step %c1](%acc = %zero_i64 : i64) -> (i64) {\n"
+        "    %req_i = index.assume %i [lt(%i, %plan_extent)] : index\n"
+        "    %tok_len32 = view.load %requests[%req_i, 0] : view<[%plan_extent]x9xi32> -> i32\n"
+        "    %tok_len = scalar.extui %tok_len32 : i32 to i64\n"
+        "    %next = scalar.addi %acc, %tok_len : i64\n"
+        "    scf.yield %next : i64\n"
+        "  }\n"
+        "  %record_bytes = scalar.constant 24 : i64\n"
+        "  %bytes64 = scalar.muli %total_init, %record_bytes : i64\n"
+        "  %bounded_bytes = scalar.assume %bytes64 [range(%bytes64, 24, 103079215056)] : i64\n"
+        "  %length = index.cast %bounded_bytes : i64 to offset\n"
+        "  %storage = buffer.alloca<private> align(8) %length : buffer\n"
+        "  %total_recs = scalar.divui %bounded_bytes, %record_bytes : i64\n"
+        "  %rec_count = index.cast %total_recs : i64 to index\n"
+        "  %records = buffer.view %storage[%origin] : buffer -> view<[%rec_count]x3xi64>\n"
+        "  %four = scalar.constant 4 : i64\n"
+        "  %cursor_final = scf.for %i = [%c0 to %spans step %c1](%cursor = %c0 : index) -> (index) {\n"
+        "    %span = index.cast %i : index to i64\n"
+        "    %req_i = index.assume %i [lt(%i, %plan_extent)] : index\n"
+        "    %tok_len32 = view.load %requests[%req_i, 0] : view<[%plan_extent]x9xi32> -> i32\n"
+        "    %tok_bounded = scalar.assume %tok_len32 [range(%tok_len32, 1, 2147483647)] : i32\n"
+        "    %tok_n = index.cast %tok_bounded : i32 to index\n"
+        "    %next_cursor = scf.for %t = [%c0 to %tok_n step %c1](%pos = %cursor : index) -> (index) {\n"
+        "      %p = index.assume %pos [ge(%pos, %c0), lt(%pos, %rec_count)] : index\n"
+        "      view.store %span, %records[%p, 0] : i64, view<[%rec_count]x3xi64>\n"
+        "      view.store %zero_i64, %records[%p, 1] : i64, view<[%rec_count]x3xi64>\n"
+        "      view.store %four, %records[%p, 2] : i64, view<[%rec_count]x3xi64>\n"
+        "      %np = index.add %pos, %c1 : index\n"
+        "      scf.yield %np : index\n"
+        "    }\n"
+        "    scf.yield %next_cursor : index\n"
+        "  }\n"
+        "  func.return %storage : buffer\n"
+        "}\n";
+    ctrl.replace(fn_pos, fn_end - fn_pos, new_fn);
+    tap_control_path_ =
+        iree::testing::MakeTempFilePath("tap_control", ".loom");
+    {
+      std::ofstream out(tap_control_path_, std::ios::binary | std::ios::trunc);
+      out.write(ctrl.data(), static_cast<std::streamsize>(ctrl.size()));
+    }
+    auto options = ModelOptions();
+    options.sources.control = iree_make_cstring_view(tap_control_path_.c_str());
+    IREE_ASSERT_OK(loom_serve_text_model_allocate(
+        device_, storage_owner_, &options, host_allocator_, &model_));
+    IREE_ASSERT_OK(loom_serve_tap_store_create(
+        &tap_options_, iree_allocator_system(), &tap_store_));
   }
 
   void TearDown() override {
@@ -445,6 +517,9 @@ class TapAdmissionServiceTest : public SourceTextServiceTest {
     }
     loom_serve_tap_store_destroy(tap_store_);
     tap_store_ = nullptr;
+    if (!tap_control_path_.empty()) {
+      std::remove(tap_control_path_.c_str());
+    }
   }
 
   loom_serve_text_options_t ModelOptions() const override {
@@ -453,6 +528,7 @@ class TapAdmissionServiceTest : public SourceTextServiceTest {
     options.span_capacity = 2;
     options.pool_capacity = 64;
     options.checkpoint_capacity = 2;
+    options.enable_capture = true;
     return options;
   }
 
@@ -477,6 +553,7 @@ class TapAdmissionServiceTest : public SourceTextServiceTest {
   loom_serve_tap_store_options_t tap_options_ = {};
   uint32_t tap_layer_ = 24u;
   iree_duration_t scheduling_quantum_ = 0;
+  std::string tap_control_path_;
   bool torn_down_ = false;
   loom_serve_tap_store_t* tap_store_ = nullptr;
 };
@@ -485,8 +562,9 @@ TEST_F(TapAdmissionServiceTest, RejectsZeroTapLayer) {
   tap_layer_ = 0u;
   Start(16);
   const std::string no_layer = Read(Send(TapRequest("abxa", 1)));
-  EXPECT_EQ(no_layer.find("HTTP/1.1 400 "), 0u) << no_layer;
-  EXPECT_NE(no_layer.find("tap_layer"), std::string::npos) << no_layer;
+  EXPECT_EQ(no_layer.find("HTTP/1.1 409 "), 0u) << no_layer;
+  EXPECT_NE(no_layer.find("FAILED_PRECONDITION"), std::string::npos)
+      << no_layer;
   EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
 }
 
@@ -496,13 +574,13 @@ TEST_F(TapAdmissionServiceTest, RejectsCheckpointBackedTapCapture) {
   const std::string seed = Read(Send(
       Request(Message("user", "abxa"), 1), "X-Loom-Session: seed\r\n"));
   ASSERT_EQ(seed.find("HTTP/1.1 200 "), 0u) << seed;
-  const std::string ckpt = Read(Send(
-      R"({"session":"seed","name":"cp0"})", "", "/v1/checkpoints", "POST"));
-  ASSERT_EQ(ckpt.find("HTTP/1.1 200 "), 0u) << ckpt;
+  const std::string ckpt =
+      Read(Send("", "X-Loom-Session: seed\r\n", "/v1/checkpoints/cp0", "POST"));
+  ASSERT_EQ(ckpt.find("HTTP/1.1 201 "), 0u) << ckpt;
   const std::string bad =
       Read(Send(TapRequest("baxa", 1), "X-Loom-Checkpoint: cp0\r\n"));
   EXPECT_EQ(bad.find("HTTP/1.1 400 "), 0u) << bad;
-  EXPECT_NE(bad.find("unprefixed"), std::string::npos) << bad;
+  EXPECT_NE(bad.find("INVALID_ARGUMENT"), std::string::npos) << bad;
   EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
 }
 

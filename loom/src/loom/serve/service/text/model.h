@@ -153,6 +153,8 @@ typedef struct loom_serve_text_options_t {
   // Requires pooled execution. Source reserves reader/writer slot headroom;
   // elastic backing commits only used ranges, fixed backing reserves it all.
   iree_host_size_t checkpoint_capacity;
+  // Retains optional capture_epoch export when compiling generative sources.
+  bool enable_capture;
   // Service-owned automatic histories, additional to explicit checkpoints.
   // Zero initialization retains the exact checkpoint-only native contract.
   loom_serve_text_cache_options_t cache;

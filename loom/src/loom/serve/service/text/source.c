@@ -568,12 +568,17 @@ iree_status_t loom_serve_text_source_compile_control(
   const bool encodes = options->mode == LOOM_SERVE_TEXT_MODE_ENCODE;
   // Pooled and draft-backed providers need no isolated step definition.
   const iree_host_size_t first_generation_root = source->packed_rows ? 1 : 0;
+  const iree_string_view_t capture_root = IREE_SVL("capture_epoch");
+  const iree_string_view_list_t additional_roots =
+      (!encodes && options->enable_capture)
+          ? (iree_string_view_list_t){1, &capture_root}
+          : (iree_string_view_list_t){0};
   return loom_runtime_program_compile_service_cached(
       jit, source->environment, &options->sources, options->sources.control,
       encodes ? IREE_ARRAYSIZE(encoding_roots)
               : IREE_ARRAYSIZE(generation_roots) - first_generation_root,
       encodes ? encoding_roots : generation_roots + first_generation_root,
-      (iree_string_view_list_t){0}, source->host_allocator, &source->module);
+      additional_roots, source->host_allocator, &source->module);
 }
 
 void loom_serve_text_source_deinitialize(loom_serve_text_source_t* source) {
