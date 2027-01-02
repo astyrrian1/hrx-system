@@ -1131,7 +1131,7 @@ TEST(ModelConfigurationTest, RealtimeModelCardLoadsPresetOptions) {
   std::remove(path.c_str());
 }
 
-TEST(ConfigurationTest, ParsesOptionalTextTapLayer) {
+TEST(ModelConfigurationTest, ParsesOptionalTextTapLayer) {
   static constexpr const char kConfig[] = R"json({
     "name": "tap-text",
     "definition": {

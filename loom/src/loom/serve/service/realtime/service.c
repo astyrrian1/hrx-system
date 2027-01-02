@@ -1109,19 +1109,19 @@ static iree_status_t loom_serve_realtime_advance(
         break;
       }
     }
-    const bool timer_stopping = stopping || !iree_status_is_ok(advance_status);
+    const bool timer_fatal = !iree_status_is_ok(advance_status);
     bool timer_progress = false;
     bool timer_tick = false;
     iree_status_t timer_status = iree_ok_status();
-    if (has_stopping_socket && !timer_stopping) {
+    if (has_stopping_socket && !timer_fatal) {
       timer_status = loom_runtime_timer_advance(
           &service->stop_timer, /*stopping=*/false, /*enabled=*/true,
           &timer_progress, &timer_tick);
-    } else if (timer_stopping ||
+    } else if (stopping || timer_fatal ||
                loom_runtime_timer_is_pending(&service->stop_timer)) {
       timer_status = loom_runtime_timer_advance(
-          &service->stop_timer, /*stopping=*/timer_stopping, /*enabled=*/false,
-          &timer_progress, &timer_tick);
+          &service->stop_timer, /*stopping=*/stopping || timer_fatal,
+          /*enabled=*/false, &timer_progress, &timer_tick);
     }
     if (!iree_status_is_ok(timer_status)) {
       // Abort stopping slots rather than leaving shutdown wedged on a failed
