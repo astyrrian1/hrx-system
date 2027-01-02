@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cmath>
@@ -958,6 +959,131 @@ TEST(RealtimeServiceTest, SnapshotTracksConnectionAndSessionLifecycle) {
   EXPECT_EQ(snap.queued_requests, 0u);
   EXPECT_EQ(snap.active_requests, 0u);
 
+  loom_serve_realtime_service_free(rt);
+  IREE_EXPECT_OK(loom_serve_http_listener_free(listener));
+  loom_serve_http_server_free(server);
+  iree_async_proactor_pool_release(pool);
+}
+
+TEST(RealtimeServiceTest, PathConfinementRejectsEmptyBaseAndSymlinkEscape) {
+  loom_serve_realtime_resolved_config_t cfg;
+  loom_runtime_sources_t empty_sources = {};
+  empty_sources.base_directory = iree_string_view_empty();
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_serve_realtime_runtime_resolve_config(
+          &empty_sources, IREE_SV("{\"commands\":\"commands.loom\"}"), &cfg));
+
+  char root_tmpl[] = "/tmp/loom_rt_root_XXXXXX";
+  char outside_tmpl[] = "/tmp/loom_rt_out_XXXXXX";
+  ASSERT_NE(mkdtemp(root_tmpl), nullptr);
+  ASSERT_NE(mkdtemp(outside_tmpl), nullptr);
+  const std::string outside_file = std::string(outside_tmpl) + "/secret.loom";
+  FILE* f = fopen(outside_file.c_str(), "wb");
+  ASSERT_NE(f, nullptr);
+  fclose(f);
+  const std::string link_path = std::string(root_tmpl) + "/escape.loom";
+  ASSERT_EQ(symlink(outside_file.c_str(), link_path.c_str()), 0);
+  const std::string dangling_link = std::string(root_tmpl) + "/dangling.loom";
+  ASSERT_EQ(symlink("/etc/nonexistent_loom_escape", dangling_link.c_str()), 0);
+
+  loom_runtime_sources_t sources = {};
+  sources.base_directory = iree_make_cstring_view(root_tmpl);
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_serve_realtime_runtime_resolve_config(
+          &sources, IREE_SV("{\"commands\":\"escape.loom\"}"), &cfg));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_serve_realtime_runtime_resolve_config(
+          &sources, IREE_SV("{\"commands\":\"dangling.loom\"}"), &cfg));
+
+  unlink(dangling_link.c_str());
+  unlink(link_path.c_str());
+  unlink(outside_file.c_str());
+  rmdir(outside_tmpl);
+  rmdir(root_tmpl);
+}
+
+TEST(RealtimeServiceTest, PingFloodIsCappedPerTurnAndPreservesPongs) {
+  iree_async_proactor_pool_t* pool = nullptr;
+  IREE_ASSERT_OK(iree_async_proactor_pool_create(
+      1, nullptr, iree_async_proactor_pool_options_default(),
+      iree_allocator_system(), &pool));
+  iree_async_proactor_t* proactor = nullptr;
+  IREE_ASSERT_OK(iree_async_proactor_pool_get(pool, 0, &proactor));
+  loom_serve_http_server_t* server = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_server_allocate(
+      pool, &loom_serve_http_server_options_default(), iree_allocator_system(),
+      &server));
+  auto lopts = loom_serve_http_listener_options_default();
+  lopts.address = IREE_SV("127.0.0.1:0");
+  loom_serve_http_listener_t* listener = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_listener_allocate(
+      server, &lopts, iree_allocator_system(), &listener));
+  const uint16_t port = loom_serve_http_listener_address(listener).port;
+
+  loom_serve_realtime_service_options_t ropts =
+      loom_serve_realtime_service_options_default();
+  ropts.name = IREE_SV("ping-test");
+  ropts.max_sessions = 1;
+  ropts.proactor = proactor;
+  loom_serve_realtime_service_t* rt = nullptr;
+  IREE_ASSERT_OK(loom_serve_realtime_service_allocate(
+      &ropts, iree_allocator_system(), &rt));
+  auto iface = loom_serve_realtime_service_interface(rt);
+  iface.runtime.vtable->set_observer(iface.runtime.self,
+                                     {.wake = NoopWake, .user_data = nullptr});
+
+  int fd = ConnectLoopback(port);
+  ASSERT_GE(fd, 0);
+  const std::string req =
+      "GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+      "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+  SendAll(fd, req.data(), req.size());
+  loom_serve_http_claim_t* claim = nullptr;
+  for (int i = 0; i < 200 && !claim; ++i) {
+    claim = loom_serve_http_server_take_request(server);
+    if (!claim) {
+      usleep(1000);
+    }
+  }
+  ASSERT_NE(claim, nullptr);
+  iface.http.accept(iface.http.self, claim, 0);
+  std::string resp;
+  while (resp.find("\r\n\r\n") == std::string::npos) {
+    char buf[256];
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    ASSERT_GT(n, 0);
+    resp.append(buf, static_cast<size_t>(n));
+  }
+  // Send 12 PINGs and verify all 12 PONGs arrive cleanly over multiple turns.
+  for (int i = 0; i < 12; ++i) {
+    char payload[8];
+    snprintf(payload, sizeof(payload), "p%02d", i);
+    SendMaskedFrame(fd, 9, payload, strlen(payload));
+  }
+  for (int i = 0; i < 40; ++i) {
+    bool progress = false;
+    IREE_ASSERT_OK(
+        iface.runtime.vtable->advance(iface.runtime.self, 0, &progress));
+    usleep(1000);
+  }
+  for (int i = 0; i < 12; ++i) {
+    auto [op, p] = RecvServerFrame(fd);
+    ASSERT_EQ(op, 10);
+    char expected[8];
+    snprintf(expected, sizeof(expected), "p%02d", i);
+    EXPECT_EQ(p, expected);
+  }
+  close(fd);
+  for (int i = 0; i < 20; ++i) {
+    bool progress = false;
+    IREE_ASSERT_OK(
+        iface.runtime.vtable->advance(iface.runtime.self, 0, &progress));
+    usleep(1000);
+  }
   loom_serve_realtime_service_free(rt);
   IREE_EXPECT_OK(loom_serve_http_listener_free(listener));
   loom_serve_http_server_free(server);

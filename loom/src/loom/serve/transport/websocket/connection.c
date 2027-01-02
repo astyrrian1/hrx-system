@@ -562,15 +562,15 @@ bool loom_serve_websocket_peek_type(
   return message != NULL;
 }
 
-loom_serve_websocket_message_t* loom_serve_websocket_take_control(
-    loom_serve_websocket_t* socket,
+loom_serve_websocket_message_t* loom_serve_websocket_take_control_filtered(
+    loom_serve_websocket_t* socket, bool allow_ping,
     loom_serve_websocket_message_type_t* out_type,
     iree_const_byte_span_t* out_payload) {
   iree_slim_mutex_lock(&socket->mutex);
   loom_serve_websocket_message_t* prev = NULL;
   loom_serve_websocket_message_t* message = socket->head;
   while (message && message->type != LOOM_SERVE_WEBSOCKET_CLOSE &&
-         message->type != LOOM_SERVE_WEBSOCKET_PING) {
+         (!allow_ping || message->type != LOOM_SERVE_WEBSOCKET_PING)) {
     prev = message;
     message = message->next;
   }
@@ -593,6 +593,14 @@ loom_serve_websocket_message_t* loom_serve_websocket_take_control(
                      : iree_const_byte_span_empty();
   iree_slim_mutex_unlock(&socket->mutex);
   return message;
+}
+
+loom_serve_websocket_message_t* loom_serve_websocket_take_control(
+    loom_serve_websocket_t* socket,
+    loom_serve_websocket_message_type_t* out_type,
+    iree_const_byte_span_t* out_payload) {
+  return loom_serve_websocket_take_control_filtered(socket, /*allow_ping=*/true,
+                                                    out_type, out_payload);
 }
 
 loom_serve_websocket_message_t* loom_serve_websocket_take(

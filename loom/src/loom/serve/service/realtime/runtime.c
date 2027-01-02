@@ -8,7 +8,9 @@
 
 #include <limits.h>
 #include <math.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 
 #include "iree/base/internal/json.h"
@@ -211,6 +213,16 @@ static bool loom_serve_realtime_path_is_confined(iree_string_view_t rel) {
   return true;
 }
 
+static bool loom_serve_realtime_canonical_is_within(const char* canon_base,
+                                                    const char* canon_target) {
+  const size_t base_len = strlen(canon_base);
+  if (base_len == 1 && canon_base[0] == '/') {
+    return canon_target[0] == '/';
+  }
+  return strncmp(canon_target, canon_base, base_len) == 0 &&
+         (canon_target[base_len] == '/' || canon_target[base_len] == '\0');
+}
+
 static iree_status_t loom_serve_realtime_join_path(iree_string_view_t base,
                                                    iree_string_view_t rel,
                                                    char* dst, size_t cap,
@@ -219,14 +231,17 @@ static iree_status_t loom_serve_realtime_join_path(iree_string_view_t base,
     dst[0] = '\0';
     return iree_ok_status();
   }
+  if (!base.size) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "realtime path '%s' requires a non-empty model root directory",
+        field_name);
+  }
   if (!loom_serve_realtime_path_is_confined(rel)) {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
         "realtime path '%s' must be relative and confined to the model root",
         field_name);
-  }
-  if (!base.size) {
-    return loom_serve_realtime_copy_cstr(rel, dst, cap, field_name);
   }
   const bool slash = (base.data[base.size - 1] == '/');
   int n = iree_snprintf(dst, cap, "%.*s%s%.*s", (int)base.size, base.data,
@@ -235,6 +250,51 @@ static iree_status_t loom_serve_realtime_join_path(iree_string_view_t base,
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "realtime path '%s' exceeds maximum length",
                             field_name);
+  }
+  char base_cstr[PATH_MAX];
+  if (base.size >= sizeof(base_cstr)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "realtime model root exceeds PATH_MAX");
+  }
+  memcpy(base_cstr, base.data, base.size);
+  base_cstr[base.size] = '\0';
+  char canon_base[PATH_MAX];
+  if (realpath(base_cstr, canon_base) != NULL) {
+    char probe[PATH_MAX];
+    if ((size_t)n >= sizeof(probe)) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "realtime path '%s' exceeds PATH_MAX",
+                              field_name);
+    }
+    memcpy(probe, dst, (size_t)n + 1);
+    while (probe[0] != '\0') {
+      char canon_target[PATH_MAX];
+      if (realpath(probe, canon_target) != NULL) {
+        if (!loom_serve_realtime_canonical_is_within(canon_base,
+                                                     canon_target)) {
+          return iree_make_status(
+              IREE_STATUS_INVALID_ARGUMENT,
+              "realtime path '%s' escapes model root", field_name);
+        }
+        break;
+      }
+      if (errno != ENOENT) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "realtime path '%s' failed canonicalization",
+                                field_name);
+      }
+      struct stat st;
+      if (lstat(probe, &st) == 0 && S_ISLNK(st.st_mode)) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "realtime path '%s' contains a dangling symlink", field_name);
+      }
+      char* last_slash = strrchr(probe, '/');
+      if (!last_slash || last_slash == probe) {
+        break;
+      }
+      *last_slash = '\0';
+    }
   }
   return iree_ok_status();
 }
@@ -758,13 +818,29 @@ static iree_status_t loom_serve_realtime_load_wav_mono_f32(
                                   "reference_wav chunk exceeds file size");
         break;
       }
-      if (memcmp(hdr, "fmt ", 4) == 0 && sz >= 16) {
+      if (memcmp(hdr, "fmt ", 4) == 0) {
+        if (have_fmt) {
+          status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                    "reference_wav contains duplicate fmt chunk");
+          break;
+        }
+        if (sz < 16) {
+          status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                    "reference_wav fmt chunk is truncated");
+          break;
+        }
         audio_fmt = loom_serve_realtime_read_u16_le(base + off);
         channels = loom_serve_realtime_read_u16_le(base + off + 2);
         sample_rate = loom_serve_realtime_read_u32_le(base + off + 4);
         bits_per_sample = loom_serve_realtime_read_u16_le(base + off + 14);
         have_fmt = true;
       } else if (memcmp(hdr, "data", 4) == 0) {
+        if (have_data) {
+          status = iree_make_status(
+              IREE_STATUS_INVALID_ARGUMENT,
+              "reference_wav contains duplicate data chunk");
+          break;
+        }
         pcm_data = base + off;
         pcm_bytes = sz;
         have_data = true;
@@ -788,7 +864,10 @@ static iree_status_t loom_serve_realtime_load_wav_mono_f32(
   if (iree_status_is_ok(status)) {
     const uint32_t bytes_per_sample = bits_per_sample / 8u;
     uint32_t total_samples = pcm_bytes / bytes_per_sample;
-    if (total_samples == 0) {
+    if ((pcm_bytes % bytes_per_sample) != 0) {
+      status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "reference_wav has a partial PCM sample frame");
+    } else if (total_samples == 0) {
       status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "reference_wav contains no audio samples");
     } else {
@@ -1749,8 +1828,6 @@ static iree_status_t loom_serve_realtime_session_reset(
         .row_length = sizeof(float) * LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT,
         .row_count = 1,
         .slice_count = 1};
-    const iree_hal_transfer_region_t row_region = {
-        .row_length = rt->row_bytes, .row_count = 1, .slice_count = 1};
     const iree_hal_transfer_region_t lat_region = {
         .row_length = rt->latent_bytes, .row_count = 1, .slice_count = 1};
 
@@ -1978,7 +2055,7 @@ static iree_status_t loom_serve_realtime_session_reset(
         tok_buf = rt->eop_embed;
       }
       float cf_last[LOOM_SERVE_REALTIME_STEP_CFG_F32_COUNT];
-      iree_hal_transfer_operation_t up_ops[3];
+      iree_hal_transfer_operation_t up_ops[2];
       iree_host_size_t up_count = 0;
       up_ops[up_count++] = (iree_hal_transfer_operation_t){
           .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
@@ -1997,16 +2074,6 @@ static iree_status_t loom_serve_realtime_session_reset(
             .update = {.source_buffer = cf_last,
                        .target_buffer = rt->step_cfg_f32,
                        .region = &cf_region},
-        };
-      }
-      if (tok_buf == s->token_embed) {
-        const uint8_t* tok_row =
-            rt->embed_table + (uint64_t)prompt_tokens[k] * rt->row_bytes;
-        up_ops[up_count++] = (iree_hal_transfer_operation_t){
-            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
-            .update = {.source_buffer = tok_row,
-                       .target_buffer = s->token_embed,
-                       .region = &row_region},
         };
       }
       status = loom_runtime_execution_transfer(rt->execution, up_count, up_ops,

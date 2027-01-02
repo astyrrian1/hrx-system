@@ -85,6 +85,14 @@ loom_serve_websocket_message_t* loom_serve_websocket_take_control(
     loom_serve_websocket_message_type_t* out_type,
     iree_const_byte_span_t* out_payload);
 
+// Same as loom_serve_websocket_take_control(), except PING frames are left
+// queued when |allow_ping| is false so CLOSE can always be drained without
+// dropping PONG replies under send backpressure.
+loom_serve_websocket_message_t* loom_serve_websocket_take_control_filtered(
+    loom_serve_websocket_t* socket, bool allow_ping,
+    loom_serve_websocket_message_type_t* out_type,
+    iree_const_byte_span_t* out_payload);
+
 loom_serve_websocket_message_t* loom_serve_websocket_take(
     loom_serve_websocket_t* socket,
     loom_serve_websocket_message_type_t* out_type,
