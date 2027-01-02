@@ -268,10 +268,11 @@ TEST_F(TapStoreTest, TtlExpiryOverflowAndLruBudgetSafety) {
                             store, 104, iree_make_cstring_view(id_b), &dev_a_,
                             24, 2048, 0, &got, &span_index, nullptr));
   // Oversize capture fails without evicting id_a or id_c.
-  loom_serve_text_capture_t* big = MakeCapture(24000);
+  loom_serve_text_capture_t* big = MakeCapture(24576);
+  auto big_meta = MakeMeta("model", &dev_a_, 24, 2048, 0, 3);
   char id_big[LOOM_SERVE_TAP_ID_MAX_BYTES] = {};
   IREE_EXPECT_STATUS_IS(IREE_STATUS_RESOURCE_EXHAUSTED,
-                        loom_serve_tap_store_put(store, 105, big, 0, &meta,
+                        loom_serve_tap_store_put(store, 105, big, 0, &big_meta,
                                                  id_big, sizeof(id_big)));
   EXPECT_EQ(loom_serve_tap_store_entry_count(store), 2u);
   loom_serve_text_capture_release(big);
@@ -333,12 +334,15 @@ TEST_F(TapStoreTest, ValidatesByteLengthAgainstMetadataAndHandlesExtremeTime) {
   ASSERT_NE(ptr, nullptr);
   const int64_t before = state_.live_allocs.load();
   iree_status_t st = iree_allocator_realloc(alloc_, 0, &ptr);
-  if (iree_status_is_ok(st) && ptr != nullptr) {
-    iree_allocator_free(alloc_, ptr);
-  } else {
+  if (!iree_status_is_ok(st)) {
     iree_status_ignore(st);
   }
-  EXPECT_LE(state_.live_allocs.load(), before);
+  if (ptr != nullptr) {
+    EXPECT_EQ(state_.live_allocs.load(), before);
+    iree_allocator_free(alloc_, ptr);
+  } else {
+    EXPECT_EQ(state_.live_allocs.load(), before - 1);
+  }
 
   loom_serve_tap_store_destroy(store);
 }
