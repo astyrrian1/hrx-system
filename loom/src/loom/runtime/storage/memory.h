@@ -562,6 +562,19 @@ iree_hal_memory_mapping_operation_t loom_runtime_memory_operation_mapping(
     const loom_runtime_memory_operation_t* operation, iree_host_size_t index,
     iree_hal_buffer_binding_t* out_range);
 
+// Returns the number of newly bound target ranges planned by a commit
+// operation. Available immediately after submission without awaiting
+// completion. Returns 0 for NULL, trim/unbind, relocation, or failed
+// preparation.
+iree_host_size_t loom_runtime_memory_operation_planned_bind_count(
+    const loom_runtime_memory_operation_t* operation);
+
+// Returns the planned newly bound target range at |index| below
+// planned_bind_count. The target buffer remains borrowed from the caller's
+// virtual reservation.
+iree_hal_buffer_binding_t loom_runtime_memory_operation_planned_bind(
+    const loom_runtime_memory_operation_t* operation, iree_host_size_t index);
+
 // Releases a completed operation. Caller-owned reservations may then be trimmed
 // or destroyed. NULL is accepted; this never waits for native work.
 void loom_runtime_memory_operation_free(
