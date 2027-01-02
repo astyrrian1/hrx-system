@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "iree/base/internal/json.h"
+#include "loom/runtime/host/timer.h"
 #include "loom/serve/http/json_error.h"
 #include "loom/serve/service/endpoint.h"
 #include "loom/serve/transport/http/request.h"
@@ -79,6 +80,9 @@ struct loom_serve_realtime_service_t {
   const iree_tokenizer_t* tokenizer;
   loom_serve_realtime_backend_t backend;
   loom_runtime_wake_callback_t observer;
+  iree_async_proactor_t* proactor;
+  loom_runtime_timer_t stop_timer;
+  bool stop_timer_initialized;
   loom_serve_realtime_slot_t* slots;
   float* pcm_in_scratch;
   float* pcm_out_scratch;
@@ -178,19 +182,35 @@ static void loom_serve_realtime_finalize_decoder(
     loom_serve_realtime_service_t* service, loom_serve_realtime_slot_t* slot,
     iree_string_builder_t* out) {
   iree_string_builder_reset(out);
-  if (!service->tokenizer || !slot->decode_state) return;
-  char* dst = NULL;
-  iree_host_size_t cap = 0;
-  iree_status_t st = iree_string_builder_reserve_for_append(
-      out, IREE_TOKENIZER_DECODE_OUTPUT_RECOMMENDED_SIZE, &dst, &cap);
-  iree_host_size_t len = 0;
-  if (iree_status_is_ok(st)) {
+  if (!service->tokenizer || !slot->decode_state) {
+    return;
+  }
+  iree_host_size_t request_cap = IREE_TOKENIZER_DECODE_OUTPUT_RECOMMENDED_SIZE;
+  const iree_host_size_t max_cap = 64u * 1024u;
+  iree_status_t st = iree_ok_status();
+  while (request_cap <= max_cap) {
+    char* dst = NULL;
+    iree_host_size_t cap = 0;
+    st = iree_string_builder_reserve_for_append(out, request_cap, &dst, &cap);
+    if (!iree_status_is_ok(st)) {
+      break;
+    }
+    iree_host_size_t len = 0;
     st = iree_tokenizer_decode_state_finalize(
         slot->decode_state, iree_make_mutable_string_view(dst, cap), &len);
+    if (iree_status_is_ok(st)) {
+      iree_string_builder_commit_append(out, len);
+      break;
+    }
+    if (iree_status_is_resource_exhausted(st) && request_cap < max_cap) {
+      iree_status_ignore(st);
+      iree_string_builder_reset(out);
+      request_cap *= 2u;
+      continue;
+    }
+    break;
   }
-  if (iree_status_is_ok(st)) {
-    iree_string_builder_commit_append(out, len);
-  } else {
+  if (!iree_status_is_ok(st)) {
     iree_status_ignore(st);
     iree_string_builder_reset(out);
   }
@@ -488,6 +508,9 @@ static void loom_serve_realtime_set_observer(
     void* self, loom_runtime_wake_callback_t observer) {
   loom_serve_realtime_service_t* service = self;
   service->observer = observer;
+  if (service->stop_timer_initialized) {
+    loom_runtime_timer_set_observer(&service->stop_timer, observer);
+  }
 }
 
 static bool loom_serve_realtime_has_requests(void* self) {
@@ -499,8 +522,9 @@ static bool loom_serve_realtime_has_requests(void* self) {
 }
 
 static bool loom_serve_realtime_is_pending(void* self) {
-  (void)self;
-  return false;
+  loom_serve_realtime_service_t* service = self;
+  return service->stop_timer_initialized &&
+         loom_runtime_timer_is_pending(&service->stop_timer);
 }
 
 static bool loom_serve_realtime_is_active(void* self) {
@@ -907,22 +931,36 @@ static iree_status_t loom_serve_realtime_advance(
     // 3. Drain queued messages before checking !is_open so a peer's final
     //    Close frame is always observed for orderly finish().
     bool slot_closed = false;
-    while (!slot->has_pending_binary && !slot->has_pending_text &&
-           !slot->has_pending_close) {
+    while (!slot->has_pending_close) {
       const bool closing_only = stopping || slot->local_closing;
-      if (!closing_only && !loom_serve_websocket_peer_closed(slot->socket) &&
-          !loom_serve_websocket_can_send(slot->socket, frame_bytes)) {
-        break;
-      }
-      if (!closing_only && ran_model) {
-        // Bounded owner turn: at most one model-invoking step per advance().
-        break;
-      }
+      const bool can_send_pcm =
+          !slot->has_pending_binary && !slot->has_pending_text &&
+          !closing_only &&
+          loom_serve_websocket_can_send(slot->socket, frame_bytes);
       loom_serve_websocket_message_type_t type = LOOM_SERVE_WEBSOCKET_TEXT;
       iree_const_byte_span_t payload = iree_const_byte_span_empty();
-      loom_serve_websocket_message_t* msg =
-          loom_serve_websocket_take(slot->socket, &type, &payload);
-      if (!msg) break;
+      loom_serve_websocket_message_t* msg = NULL;
+      // Control frames (CLOSE/PING) always bypass PCM output backpressure.
+      msg = loom_serve_websocket_take_control(slot->socket, &type, &payload);
+      if (!msg) {
+        loom_serve_websocket_message_type_t next_type =
+            LOOM_SERVE_WEBSOCKET_TEXT;
+        if (!loom_serve_websocket_peek_type(slot->socket, &next_type)) {
+          break;
+        }
+        if (next_type == LOOM_SERVE_WEBSOCKET_BINARY &&
+            (!can_send_pcm || ran_model)) {
+          break;
+        }
+        if (next_type == LOOM_SERVE_WEBSOCKET_TEXT && !closing_only &&
+            (ran_model || slot->has_pending_binary || slot->has_pending_text)) {
+          break;
+        }
+        msg = loom_serve_websocket_take(slot->socket, &type, &payload);
+        if (!msg) {
+          break;
+        }
+      }
 
       iree_status_t status = iree_ok_status();
       bool msg_ran_model = false;
@@ -994,6 +1032,27 @@ static iree_status_t loom_serve_realtime_advance(
       loom_serve_realtime_close_slot(service, slot, /*abort_now=*/true);
       *out_progress = true;
     }
+  }
+  if (service->stop_timer_initialized) {
+    bool has_stopping_socket = false;
+    for (uint32_t i = 0; i < service->max_sessions; ++i) {
+      if (service->slots[i].socket && service->slots[i].stopping_initiated) {
+        has_stopping_socket = true;
+        break;
+      }
+    }
+    bool timer_progress = false;
+    bool timer_tick = false;
+    if (has_stopping_socket) {
+      iree_status_ignore(loom_runtime_timer_advance(
+          &service->stop_timer, /*stopping=*/false, /*enabled=*/true,
+          &timer_progress, &timer_tick));
+    } else if (stopping || loom_runtime_timer_is_pending(&service->stop_timer)) {
+      iree_status_ignore(loom_runtime_timer_advance(
+          &service->stop_timer, /*stopping=*/stopping, /*enabled=*/false,
+          &timer_progress, &timer_tick));
+    }
+    *out_progress |= timer_progress;
   }
   return iree_ok_status();
 }
@@ -1217,6 +1276,13 @@ iree_status_t loom_serve_realtime_service_allocate(
         host_allocator, frame_samples, sizeof(float),
         (void**)&service->pcm_out_scratch);
   }
+  if (iree_status_is_ok(status) && options->proactor) {
+    service->proactor = options->proactor;
+    loom_runtime_timer_initialize(&service->stop_timer);
+    loom_runtime_timer_configure(&service->stop_timer, service->proactor,
+                                 250000000LL);
+    service->stop_timer_initialized = true;
+  }
   if (!iree_status_is_ok(status)) {
     loom_serve_realtime_service_free(service);
     return status;
@@ -1243,6 +1309,10 @@ void loom_serve_realtime_service_free(loom_serve_realtime_service_t* service) {
   iree_string_builder_deinitialize(&service->text_scratch);
   iree_allocator_free(service->host_allocator, service->pcm_in_scratch);
   iree_allocator_free(service->host_allocator, service->pcm_out_scratch);
+  if (service->stop_timer_initialized) {
+    loom_runtime_timer_deinitialize(&service->stop_timer);
+    service->stop_timer_initialized = false;
+  }
   iree_allocator_free(service->host_allocator, service);
 }
 

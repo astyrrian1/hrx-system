@@ -1221,6 +1221,15 @@ static iree_status_t loom_serve_realtime_registration_prepare(
     service_options.backend =
         reg->runtime ? loom_serve_realtime_runtime_backend(reg->runtime)
                      : (loom_serve_realtime_backend_t){0};
+    if (reg->device) {
+      iree_async_proactor_t* proactor = NULL;
+      if (iree_status_is_ok(iree_async_proactor_pool_get(
+              loom_runtime_host_proactor_pool(
+                  loom_runtime_device_host(reg->device)),
+              0, &proactor))) {
+        service_options.proactor = proactor;
+      }
+    }
     iree_status_t status = loom_serve_realtime_service_allocate(
         &service_options, reg->host_allocator, &reg->service);
     if (!iree_status_is_ok(status)) {

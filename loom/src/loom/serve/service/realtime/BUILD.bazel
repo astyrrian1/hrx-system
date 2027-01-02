@@ -19,6 +19,7 @@ loom_cc_library(
     deps = [
         "//loom/src/loom/runtime:service",
         "//loom/src/loom/runtime:wake",
+        "//loom/src/loom/runtime/host:timer",
         "//loom/src/loom/serve/http:json_error",
         "//loom/src/loom/serve/service",
         "//loom/src/loom/serve/service:endpoint",
@@ -28,6 +29,7 @@ loom_cc_library(
         "//loom/src/loom/serve/transport/websocket:handshake",
         "//loom/src/loom/service:kind",
         "//loom/src/loom/util:json",
+        "//runtime/src/iree/async",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:json",
         "//runtime/src/iree/tokenizer",

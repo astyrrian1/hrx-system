@@ -189,6 +189,28 @@ static iree_status_t loom_serve_realtime_copy_cstr(iree_string_view_t src,
   return iree_ok_status();
 }
 
+static bool loom_serve_realtime_path_is_confined(iree_string_view_t rel) {
+  if (!rel.size || rel.data[0] == '/' || rel.data[0] == '\\') {
+    return false;
+  }
+  iree_host_size_t seg_start = 0;
+  for (iree_host_size_t i = 0; i <= rel.size; ++i) {
+    const char c = i < rel.size ? rel.data[i] : '/';
+    if (c == '\0') {
+      return false;
+    }
+    if (c == '/' || c == '\\') {
+      const iree_host_size_t seg_len = i - seg_start;
+      if (seg_len == 2 && rel.data[seg_start] == '.' &&
+          rel.data[seg_start + 1] == '.') {
+        return false;
+      }
+      seg_start = i + 1;
+    }
+  }
+  return true;
+}
+
 static iree_status_t loom_serve_realtime_join_path(iree_string_view_t base,
                                                    iree_string_view_t rel,
                                                    char* dst, size_t cap,
@@ -197,7 +219,13 @@ static iree_status_t loom_serve_realtime_join_path(iree_string_view_t base,
     dst[0] = '\0';
     return iree_ok_status();
   }
-  if (rel.data[0] == '/' || !base.size) {
+  if (!loom_serve_realtime_path_is_confined(rel)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "realtime path '%s' must be relative and confined to the model root",
+        field_name);
+  }
+  if (!base.size) {
     return loom_serve_realtime_copy_cstr(rel, dst, cap, field_name);
   }
   const bool slash = (base.data[base.size - 1] == '/');
@@ -364,8 +392,7 @@ static iree_status_t loom_serve_realtime_options_visit(
                                               sizeof(cfg->lm_sym_buf),
                                               "lm_symbol", NULL);
   }
-  if (iree_string_view_equal(key, IREE_SV("flow_symbol")) ||
-      iree_string_view_equal(key, IREE_SV("meanflow_symbol"))) {
+  if (iree_string_view_equal(key, IREE_SV("flow_symbol"))) {
     return loom_serve_realtime_unescape_field(value, type, cfg->flow_sym_buf,
                                               sizeof(cfg->flow_sym_buf),
                                               "flow_symbol", NULL);
@@ -501,10 +528,12 @@ static iree_status_t loom_serve_realtime_options_visit(
     double d = 0.0;
     IREE_RETURN_IF_ERROR(
         loom_serve_realtime_parse_double(value, "reference_max_seconds", &d));
-    if (d <= 0.0) {
+    const double kMaxReferenceSeconds = 60.0;
+    if (!isfinite(d) || d <= 0.0 || d > kMaxReferenceSeconds ||
+        !isfinite((float)d) || (float)d <= 0.0f) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
-          "realtime option 'reference_max_seconds' must be > 0");
+          "realtime option 'reference_max_seconds' must be finite in (0, 60]");
     }
     cfg->reference_max_seconds = (float)d;
     return iree_ok_status();
@@ -763,10 +792,21 @@ static iree_status_t loom_serve_realtime_load_wav_mono_f32(
       status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "reference_wav contains no audio samples");
     } else {
+      if (!isfinite(max_seconds) || max_seconds <= 0.0f ||
+          max_seconds > 60.0f) {
+        max_seconds = 60.0f;
+      }
+      const double max_frames_d =
+          ((double)max_seconds * (double)expected_sample_rate) /
+          (double)frame_samples;
+      const double max_safe_frames = (double)(UINT32_MAX / frame_samples);
       uint32_t max_frames =
-          (uint32_t)((max_seconds * (float)expected_sample_rate) /
-                     (float)frame_samples);
-      if (max_frames == 0) max_frames = 1;
+          max_frames_d >= max_safe_frames
+              ? (uint32_t)max_safe_frames
+              : (uint32_t)max_frames_d;
+      if (max_frames == 0) {
+        max_frames = 1;
+      }
       const uint32_t max_samples = max_frames * frame_samples;
       uint32_t start_sample = 0;
       if (total_samples > max_samples) {
@@ -1756,14 +1796,12 @@ static iree_status_t loom_serve_realtime_session_reset(
                        .region = &cf_region},
         };
       }
-      up_ops[up_count++] = (iree_hal_transfer_operation_t){
-          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE,
-          .update = {.source_buffer = tok_row,
-                     .target_buffer = s->token_embed,
-                     .region = &row_region},
-      };
       status = loom_runtime_execution_transfer(rt->execution, up_count, up_ops,
                                                &signal);
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_realtime_upload_buffer(
+            rt->execution, s->token_embed, tok_row, rt->row_bytes, &signal);
+      }
       if (iree_status_is_ok(status)) {
         iree_hal_buffer_binding_t lm_bindings[17] = {
             loom_serve_realtime_bind(rt->step_cfg_i32, 16),

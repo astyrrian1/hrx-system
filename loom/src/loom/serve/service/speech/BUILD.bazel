@@ -487,7 +487,7 @@ loomc_cc_binary(
         "@platforms//os:linux": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    visibility = ["//visibility:public"],
+    visibility = ["//loom/src/loom/serve:implementation"],
     deps = [
         ":model",
         ":request",

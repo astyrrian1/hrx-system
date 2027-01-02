@@ -71,6 +71,20 @@ bool loom_serve_websocket_can_send(loom_serve_websocket_t* socket,
 // messages still return a receipt. Interleaved controls publish immediately.
 // The receipt retains only the socket's bookkeeping and allocator state; it
 // does not retain an HTTP slot or parser. No additional payload copy occurs.
+// Returns true and sets |out_type| to the oldest queued message type without
+// removing it from the receive queue. Returns false if the queue is empty.
+bool loom_serve_websocket_peek_type(
+    loom_serve_websocket_t* socket,
+    loom_serve_websocket_message_type_t* out_type);
+
+// Removes and returns the oldest queued CLOSE or PING control frame without
+// disturbing the FIFO order of TEXT or BINARY data messages. Returns NULL when
+// no such control frame is queued.
+loom_serve_websocket_message_t* loom_serve_websocket_take_control(
+    loom_serve_websocket_t* socket,
+    loom_serve_websocket_message_type_t* out_type,
+    iree_const_byte_span_t* out_payload);
+
 loom_serve_websocket_message_t* loom_serve_websocket_take(
     loom_serve_websocket_t* socket,
     loom_serve_websocket_message_type_t* out_type,

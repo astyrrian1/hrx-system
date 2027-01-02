@@ -550,6 +550,51 @@ bool loom_serve_websocket_can_send(loom_serve_websocket_t* socket,
                         payload_length);
 }
 
+bool loom_serve_websocket_peek_type(
+    loom_serve_websocket_t* socket,
+    loom_serve_websocket_message_type_t* out_type) {
+  iree_slim_mutex_lock(&socket->mutex);
+  loom_serve_websocket_message_t* message = socket->head;
+  if (out_type) {
+    *out_type = message ? message->type : 0;
+  }
+  iree_slim_mutex_unlock(&socket->mutex);
+  return message != NULL;
+}
+
+loom_serve_websocket_message_t* loom_serve_websocket_take_control(
+    loom_serve_websocket_t* socket,
+    loom_serve_websocket_message_type_t* out_type,
+    iree_const_byte_span_t* out_payload) {
+  iree_slim_mutex_lock(&socket->mutex);
+  loom_serve_websocket_message_t* prev = NULL;
+  loom_serve_websocket_message_t* message = socket->head;
+  while (message && message->type != LOOM_SERVE_WEBSOCKET_CLOSE &&
+         message->type != LOOM_SERVE_WEBSOCKET_PING) {
+    prev = message;
+    message = message->next;
+  }
+  if (message) {
+    if (prev) {
+      prev->next = message->next;
+    } else {
+      socket->head = message->next;
+    }
+    if (!message->next) {
+      socket->tail = prev;
+    }
+    message->next = NULL;
+    message->socket = socket;
+    loom_serve_websocket_retain(socket);
+  }
+  *out_type = message ? message->type : 0;
+  *out_payload = message
+                     ? iree_make_const_byte_span(message->data, message->length)
+                     : iree_const_byte_span_empty();
+  iree_slim_mutex_unlock(&socket->mutex);
+  return message;
+}
+
 loom_serve_websocket_message_t* loom_serve_websocket_take(
     loom_serve_websocket_t* socket,
     loom_serve_websocket_message_type_t* out_type,

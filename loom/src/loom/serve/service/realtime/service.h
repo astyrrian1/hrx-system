@@ -7,6 +7,7 @@
 #ifndef LOOM_SERVE_SERVICE_REALTIME_SERVICE_H_
 #define LOOM_SERVE_SERVICE_REALTIME_SERVICE_H_
 
+#include "iree/async/proactor.h"
 #include "iree/base/api.h"
 #include "iree/tokenizer/tokenizer.h"
 #include "loom/runtime/wake.h"
@@ -85,6 +86,8 @@ typedef struct loom_serve_realtime_service_options_t {
   const iree_tokenizer_t* tokenizer;
   // Optional execution backend; NULL step_session runs the loopback stub.
   loom_serve_realtime_backend_t backend;
+  // Optional proactor used to arm the bounded STOPPING close wake timer.
+  iree_async_proactor_t* proactor;
 } loom_serve_realtime_service_options_t;
 
 // Returns neutral default options (24 kHz, 3200 samples, 4 sessions, -1 token
