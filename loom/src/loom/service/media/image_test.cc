@@ -775,4 +775,62 @@ TEST(ImageTest, AudioWav16kStereoDownmixesAndBadSampleRateRejected) {
           src_b, &limits, iree_allocator_system(), &input));
 }
 
+TEST(ImageTest, AudioWavRejectsPartialFramesAndRespectsCallerLimits) {
+  // Trailing partial byte in mono PCM16 data chunk (5 bytes != 2 * N).
+  std::string partial_mono = MakeWav16kPcm16(1, 16000, {0, 100});
+  partial_mono.push_back(0x7F);
+  // Update RIFF chunk size (offset 4) and data chunk size (offset 40).
+  const uint32_t new_riff_size = static_cast<uint32_t>(partial_mono.size() - 8);
+  const uint32_t new_data_size = 5u;
+  memcpy(&partial_mono[4], &new_riff_size, 4);
+  memcpy(&partial_mono[40], &new_data_size, 4);
+  const std::string b64_pm = B64EncodeLocal(partial_mono);
+  loom_service_media_image_source_t src_pm = {
+      .value = iree_make_string_view(b64_pm.data(), b64_pm.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  loom_service_media_image_limits_t limits = {
+      .compressed_bytes = 65536, .width = 16, .height = 16, .pixels = 256,
+  };
+  loom_service_media_image_input_t input = {};
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_pm, &limits, iree_allocator_system(), &input));
+
+  // Trailing partial frame in stereo PCM16 data chunk (6 bytes != 4 * N).
+  std::string partial_stereo = MakeWav16kPcm16(2, 16000, {10, 20, 30, 40});
+  partial_stereo.resize(partial_stereo.size() - 2);
+  const uint32_t st_riff_size =
+      static_cast<uint32_t>(partial_stereo.size() - 8);
+  const uint32_t st_data_size = 6u;
+  memcpy(&partial_stereo[4], &st_riff_size, 4);
+  memcpy(&partial_stereo[40], &st_data_size, 4);
+  const std::string b64_ps = B64EncodeLocal(partial_stereo);
+  loom_service_media_image_source_t src_ps = {
+      .value = iree_make_string_view(b64_ps.data(), b64_ps.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_ps, &limits, iree_allocator_system(), &input));
+
+  // Caller compressed_bytes limit < 4 MiB must be honored, not overridden.
+  const std::string valid_mono = MakeWav16kPcm16(1, 16000, {0, 100, 200, 300});
+  const std::string b64_v = B64EncodeLocal(valid_mono);
+  loom_service_media_image_source_t src_v = {
+      .value = iree_make_string_view(b64_v.data(), b64_v.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  loom_service_media_image_limits_t tiny_limits = {
+      .compressed_bytes = valid_mono.size() - 1,
+      .width = 16,
+      .height = 16,
+      .pixels = 256,
+  };
+  EXPECT_FALSE(iree_status_is_ok(loom_service_media_image_input_initialize(
+      src_v, &tiny_limits, iree_allocator_system(), &input)));
+}
+
 }  // namespace
