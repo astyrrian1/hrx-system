@@ -377,6 +377,7 @@ static iree_status_t loom_serve_text_http_stage_error(
   loom_serve_text_http_consumer_t* consumer =
       (loom_serve_text_http_consumer_t*)base;
   consumer->stage = LOOM_SERVE_TEXT_HTTP_STAGE_ERROR;
+  loom_serve_text_http_refresh_head(consumer);
   return loom_serve_text_http_error(IREE_SV("loom_output_error"), code,
                                     explanation, &consumer->packet);
 }

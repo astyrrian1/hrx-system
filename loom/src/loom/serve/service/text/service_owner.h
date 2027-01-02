@@ -120,6 +120,8 @@ struct loom_serve_text_service_t {
   struct loom_serve_tap_store_t* tap_store;
   // Layer index recorded in tap_store metadata for captured hidden states.
   uint32_t tap_layer;
+  // Element dtype code recorded in tap_store metadata (0 = F32).
+  uint32_t tap_dtype;
   // Device-resident encode capture retained through output CPU release.
   loom_serve_text_capture_t* device_capture;
   // One delivery receipt retaining validated names through device readiness.

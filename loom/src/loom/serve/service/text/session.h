@@ -232,6 +232,11 @@ iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,
 void loom_serve_text_session_fail_delivery(loom_serve_text_session_t* session,
                                            iree_status_t status);
 
+// Stages a structured error response before content publication, falling back
+// to delivery discard only if staging the error itself fails.
+void loom_serve_text_session_stage_error(loom_serve_text_session_t* session,
+                                         iree_status_t status);
+
 // Releases request-owned host state and ends the admitted sink's receipt.
 // Canonical completion and reusable host buffers survive retained continuation.
 // The sink takes both local causes and borrows the service's first failure.

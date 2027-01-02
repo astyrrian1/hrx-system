@@ -781,50 +781,73 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
                            LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
           !session->request.tap_captured &&
           session->request.input.offset == session->request.input.count) {
-        iree_status_t put_status = iree_ok_status();
-        const iree_host_size_t span_tokens =
-            service->epoch.spans[i].token_count;
-        if (!service->device_capture || !service->tap_store) {
-          put_status = iree_make_status(
-              IREE_STATUS_INTERNAL,
-              "tap_capture completed without a device capture handle");
-        } else if (!span_tokens || span_tokens > UINT32_MAX ||
-                   service->lifecycle.name.size >=
-                       LOOM_SERVE_TAP_MODEL_NAME_MAX_BYTES) {
-          put_status = iree_make_status(
-              IREE_STATUS_INVALID_ARGUMENT,
-              "tap_capture metadata exceeds supported bounds");
+        if (service->stopping ||
+            !loom_serve_text_sink_is_open(session->request.sink)) {
+          session->request.tap_captured = true;
+          session->request.tap_id[0] = '\0';
+          loom_serve_text_session_fail_delivery(
+              session, iree_make_status(IREE_STATUS_CANCELLED,
+                                        "tap_capture cancelled before store"));
+          tap_failed = true;
         } else {
-          const iree_hal_buffer_ref_t span_ref =
-              loom_serve_text_capture_span(service->device_capture, i);
-          const uint64_t row_bytes = (uint64_t)span_tokens * sizeof(float);
-          if (!span_ref.length || (span_ref.length % row_bytes) != 0 ||
-              (span_ref.length / row_bytes) > UINT32_MAX) {
+          iree_status_t put_status = iree_ok_status();
+          const iree_host_size_t span_tokens =
+              service->epoch.spans[i].token_count;
+          const iree_host_size_t elem_size =
+              loom_serve_tap_dtype_element_size(service->tap_dtype);
+          if (!service->device_capture || !service->tap_store) {
+            put_status = iree_make_status(
+                IREE_STATUS_INTERNAL,
+                "tap_capture completed without a device capture handle");
+          } else if (service->tap_layer == 0 || elem_size == 0) {
+            put_status = iree_make_status(
+                IREE_STATUS_FAILED_PRECONDITION,
+                "tap_capture layer or dtype metadata is unconfigured");
+          } else if (!span_tokens || span_tokens > UINT32_MAX ||
+                     service->lifecycle.name.size >=
+                         LOOM_SERVE_TAP_MODEL_NAME_MAX_BYTES) {
             put_status = iree_make_status(
                 IREE_STATUS_INVALID_ARGUMENT,
-                "tap_capture span length %" PRIdsz " is not aligned to %" PRIu64
-                " bytes",
-                span_ref.length, row_bytes);
+                "tap_capture metadata exceeds supported bounds");
           } else {
-            loom_serve_tap_metadata_t metadata = {0};
-            memcpy(metadata.producer_model, service->lifecycle.name.data,
-                   service->lifecycle.name.size);
-            metadata.device = loom_serve_text_model_device(service->model);
-            metadata.layer = service->tap_layer;
-            metadata.dim = (uint32_t)(span_ref.length / row_bytes);
-            metadata.dtype = 0u;
-            metadata.token_count = (uint32_t)span_tokens;
-            put_status = loom_serve_tap_store_put(
-                service->tap_store, iree_time_now(), service->device_capture, i,
-                &metadata, session->request.tap_id,
-                sizeof(session->request.tap_id));
+            const iree_hal_buffer_ref_t span_ref =
+                loom_serve_text_capture_span(service->device_capture, i);
+            const uint64_t row_bytes =
+                (uint64_t)span_tokens * (uint64_t)elem_size;
+            if (!span_ref.length || !row_bytes ||
+                (span_ref.length % row_bytes) != 0 ||
+                (span_ref.length / row_bytes) > UINT32_MAX) {
+              put_status = iree_make_status(
+                  IREE_STATUS_INVALID_ARGUMENT,
+                  "tap_capture span length %" PRIdsz
+                  " is not aligned to %" PRIu64 " bytes",
+                  span_ref.length, row_bytes);
+            } else {
+              loom_serve_tap_metadata_t metadata = {0};
+              memcpy(metadata.producer_model, service->lifecycle.name.data,
+                     service->lifecycle.name.size);
+              metadata.device = loom_serve_text_model_device(service->model);
+              metadata.layer = service->tap_layer;
+              metadata.dim = (uint32_t)(span_ref.length / row_bytes);
+              metadata.dtype = service->tap_dtype;
+              metadata.token_count = (uint32_t)span_tokens;
+              put_status = loom_serve_tap_store_put(
+                  service->tap_store, iree_time_now(), service->device_capture,
+                  i, &metadata, session->request.tap_id,
+                  sizeof(session->request.tap_id));
+            }
           }
-        }
-        session->request.tap_captured = true;
-        if (!iree_status_is_ok(put_status)) {
-          session->request.tap_id[0] = '\0';
-          loom_serve_text_session_fail_delivery(session, put_status);
-          tap_failed = true;
+          session->request.tap_captured = true;
+          if (!iree_status_is_ok(put_status)) {
+            session->request.tap_id[0] = '\0';
+            if (session->request.publication.stage !=
+                LOOM_SERVE_TEXT_OUTPUT_CONTENT) {
+              loom_serve_text_session_stage_error(session, put_status);
+            } else {
+              loom_serve_text_session_fail_delivery(session, put_status);
+            }
+            tap_failed = true;
+          }
         }
       }
       if (!tap_failed) {
@@ -1049,6 +1072,10 @@ static iree_status_t loom_serve_text_service_initialize(
 static void loom_serve_text_stop(loom_serve_text_service_t* service,
                                  iree_status_code_t terminal_code) {
   service->stopping = true;
+  if (service->tap_store && service->lifecycle.name.size) {
+    loom_serve_tap_store_invalidate_model(service->tap_store,
+                                          service->lifecycle.name);
+  }
   loom_runtime_residency_cancel_admission(
       loom_serve_text_model_residency(service->model));
   for (iree_host_size_t i = 0; i < service->row_count; ++i) {
@@ -1222,7 +1249,8 @@ iree_status_t loom_serve_text_service_allocate(
       .image = options->image,
       .capture_sink = options->capture_sink,
       .tap_store = options->tap_store,
-      .tap_layer = options->tap_layer ? options->tap_layer : 24u,
+      .tap_layer = options->tap_layer,
+      .tap_dtype = options->tap_dtype,
       .lifecycle = {.name = options->name,
                     .diagnostic_sink = options->diagnostic_sink},
       .max_sessions = options->max_sessions,
@@ -1598,6 +1626,7 @@ static iree_status_t loom_serve_text_advance_work(
             !first_session->request.tap_captured;
         if (first_wants_tap) {
           isolated_tap = true;
+          ready_generation = false;
           row = service->cursor;
           for (iree_host_size_t i = 0; i < service->row_count; ++i) {
             if (row != first_ready && ready[row].token_count) {
@@ -1645,7 +1674,8 @@ static iree_status_t loom_serve_text_advance_work(
                                       service->row_count, &first, spans,
                                       &service->epoch);
       const loom_serve_text_scheduling_quantum_demand_t demand = {
-          .contended = ready_prefill && ready_generation && publication_prefill,
+          .contended = !isolated_tap && ready_prefill && ready_generation &&
+                       publication_prefill,
           .minimum_token_count = publication.minimum_token_count,
           .maximum_token_count = publication.maximum_token_count,
           .device_epoch_count = publication.device_epoch_count,
@@ -1653,10 +1683,13 @@ static iree_status_t loom_serve_text_advance_work(
       const loom_serve_text_scheduling_quantum_selection_t selection =
           loom_serve_text_scheduling_quantum_select(
               &service->scheduling_quantum.policy, &demand);
+      const iree_host_size_t token_limit =
+          isolated_tap ? iree_max(selection.token_limit, rows[0].input_count)
+                       : selection.token_limit;
       bool submitted = false;
       status = loom_serve_text_submit_epoch(
-          service, &epoch_options, &publication, selection.token_limit,
-          excluded, &submitted);
+          service, &epoch_options, &publication, token_limit, excluded,
+          &submitted);
       if (iree_status_is_ok(status) && submitted) {
         service->scheduling_quantum.publication =
             (loom_serve_text_scheduling_quantum_publication_t){demand,

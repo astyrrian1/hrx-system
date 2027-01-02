@@ -104,9 +104,11 @@ typedef struct loom_serve_text_service_options_t {
   loom_serve_text_capture_sink_t capture_sink;
   // Optional server-owned tap store for HTTP tap_capture/X-Loom-Tap-Id.
   struct loom_serve_tap_store_t* tap_store;
-  // Layer index recorded in tap_store metadata for captured hidden states
-  // (0 defaults to 24 when tap_store is configured).
+  // Layer index recorded in tap_store metadata for captured hidden states.
+  // Zero rejects tap_capture requests.
   uint32_t tap_layer;
+  // Element dtype code recorded in tap_store metadata (0 = F32).
+  uint32_t tap_dtype;
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;

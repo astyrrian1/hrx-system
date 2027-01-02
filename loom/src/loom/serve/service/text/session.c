@@ -208,6 +208,17 @@ static void loom_serve_text_replace_output(loom_serve_text_session_t* session,
   }
 }
 
+void loom_serve_text_session_stage_error(loom_serve_text_session_t* session,
+                                         iree_status_t status) {
+  const iree_status_code_t code = iree_status_code(status);
+  const iree_string_view_t message = iree_status_message(status);
+  session->request.publication.failure =
+      iree_status_join(session->request.publication.failure, status);
+  loom_serve_text_replace_output(
+      session, code,
+      message.size ? message : iree_make_cstring_view(iree_status_code_string(code)));
+}
+
 static void loom_serve_text_encoding_failed(loom_serve_text_session_t* session,
                                             iree_status_t status) {
   session->request.publication.failure = status;

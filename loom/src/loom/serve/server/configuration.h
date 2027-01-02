@@ -73,6 +73,9 @@ typedef struct loom_serve_text_configuration_t {
   iree_host_size_t draft_depth;
   // Device-fed epochs per scheduling turn, one or two.
   iree_host_size_t continuation_epochs;
+  // Transformer layer index exported by capture_epoch for tap_capture (0
+  // leaves tap_capture disabled).
+  uint32_t tap_layer;
 } loom_serve_text_configuration_t;
 
 typedef struct loom_serve_image_configuration_t {

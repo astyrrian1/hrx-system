@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "loom/serve/service/text/request_admission.h"
+#include "loom/serve/service/tap/store.h"
 
 #include <string.h>
 
@@ -747,6 +748,15 @@ iree_status_t loom_serve_text_complete_preparation(
       tap_error = iree_make_status(
           IREE_STATUS_FAILED_PRECONDITION,
           "tap_capture requires server --tap_store_mb > 0");
+    } else if (service->tap_layer == 0) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "tap_capture requires model tap_layer > 0");
+    } else if (loom_serve_tap_dtype_element_size(service->tap_dtype) == 0) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "tap_capture model tap_dtype %" PRIu32 " is unsupported",
+          service->tap_dtype);
     } else if (!loom_serve_text_model_supports_capture(service->model)) {
       tap_error = iree_make_status(
           IREE_STATUS_FAILED_PRECONDITION,
@@ -762,7 +772,9 @@ iree_status_t loom_serve_text_complete_preparation(
           "tap_capture is incompatible with speculative drafting");
     } else if (!pending->input.count ||
                pending->input.count > service->scheduling.chunk_size ||
-               pending->session_prefix_count > 0) {
+               pending->session_prefix_count > 0 ||
+               pending->checkpoint != NULL ||
+               loom_serve_text_pending_session_position(pending) > 0) {
       tap_error = iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
           "tap_capture requires a single-chunk unprefixed prefill within "

@@ -268,6 +268,7 @@ typedef enum loom_serve_model_definition_field_e {
   DEFINITION_MAX_TOKENS,
   DEFINITION_DRAFT_DEPTH,
   DEFINITION_CONTINUATION_EPOCHS,
+  DEFINITION_TAP_LAYER,
   DEFINITION_SCHEDULING_QUANTUM_MS,
   DEFINITION_CHECKPOINT,
   DEFINITION_ADAPTER,
@@ -362,6 +363,10 @@ static iree_status_t loom_serve_model_configuration_text(
   IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
       &fields[DEFINITION_CONTINUATION_EPOCHS], 1, 2,
       &text->continuation_epochs));
+  iree_host_size_t tap_layer = 0;
+  IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
+      &fields[DEFINITION_TAP_LAYER], 0, UINT32_MAX, &tap_layer));
+  text->tap_layer = (uint32_t)tap_layer;
   if (!pending && (text->prefill_capacity < text->draft_depth + 1 ||
                    (text->continuation_epochs == 2 && !text->draft_depth))) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -451,6 +456,8 @@ static iree_status_t loom_serve_model_configuration_definition_parse(
                                           IREE_JSON_VALUE_TYPE_NUMBER,
                                           .kinds =
                                               (1u << LOOM_SERVICE_KIND_TEXT)},
+      [DEFINITION_TAP_LAYER] = {"tap_layer", IREE_JSON_VALUE_TYPE_NUMBER,
+                                .kinds = (1u << LOOM_SERVICE_KIND_TEXT)},
       [DEFINITION_SCHEDULING_QUANTUM_MS] = {"scheduling_quantum_ms",
                                             IREE_JSON_VALUE_TYPE_NUMBER,
                                             .kinds =

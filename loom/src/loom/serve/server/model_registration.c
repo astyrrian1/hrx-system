@@ -21,7 +21,8 @@
 #include "loom/serve/service/speech/model.h"
 #include "loom/serve/service/speech/service.h"
 #include "loom/serve/service/speech/voice_load.h"
-#include "loom/serve/service/text/cache_policy.h"
+#include "loom/serve/service/tap/store.h"
+#include "loom/src/loom/serve/service/text/cache_policy.h"
 #include "loom/serve/service/text/service.h"
 #include "loom/service/finite/component.h"
 #include "loom/service/finite/decision/protocol.h"
@@ -818,7 +819,8 @@ static iree_status_t loom_serve_text_registration_prepare(
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
         .continuation_epochs = text->continuation_epochs,
         .diagnostic_sink = registration->options->diagnostic_sink,
-        .tap_store = registration->options->tap_store};
+        .tap_store = registration->options->tap_store,
+        .tap_layer = text->tap_layer};
     status = loom_serve_text_service_allocate(
         registration->model, &options, registration->stream,
         registration->host_allocator, &registration->service);
@@ -833,6 +835,10 @@ static iree_status_t loom_serve_text_registration_retire(void* self,
                                                          bool* out_complete) {
   loom_serve_text_registration_t* registration = self;
   *out_complete = true;
+  if (registration->options->tap_store && registration->configuration) {
+    loom_serve_tap_store_invalidate_model(registration->options->tap_store,
+                                          registration->configuration->name);
+  }
   loom_serve_text_service_free(registration->service, IREE_STATUS_OK);
   registration->service = NULL;
   // Join one retirement domain before arming the other so a terminal cleanup
