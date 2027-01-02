@@ -57,7 +57,8 @@ static void loom_serve_tap_store_evict_expired_locked(
   while (i < store->count) {
     const iree_time_t created_at_ns = store->entries[i].created_at_ns;
     if (now_ns >= created_at_ns &&
-        (uint64_t)(now_ns - created_at_ns) >= (uint64_t)store->ttl_ns) {
+        ((uint64_t)now_ns - (uint64_t)created_at_ns) >=
+            (uint64_t)store->ttl_ns) {
       loom_serve_tap_store_remove_at_locked(store, i);
     } else {
       ++i;
@@ -95,24 +96,26 @@ static void loom_serve_tap_format_hex_id(
   out_id[LOOM_SERVE_TAP_ID_LENGTH] = '\0';
 }
 
+iree_host_size_t loom_serve_tap_dtype_element_size(uint32_t dtype) {
+  switch (dtype) {
+    case LOOM_SERVE_TAP_DTYPE_F32:
+      return sizeof(float);
+    default:
+      return 0;
+  }
+}
+
 static bool loom_serve_tap_id_equal_constant_time(const char* stored,
                                                   iree_host_size_t stored_len,
                                                   iree_string_view_t query) {
   const iree_host_size_t len = LOOM_SERVE_TAP_ID_LENGTH;
-  uint8_t diff = (uint8_t)((stored_len ^ query.size) != 0);
-  if (query.size == len && stored_len == len && query.data) {
-    for (iree_host_size_t i = 0; i < len; ++i) {
-      diff |= (uint8_t)((uint8_t)stored[i] ^ (uint8_t)query.data[i]);
-    }
-  } else {
-    // Still scan a fixed number of bytes to avoid short-circuiting on length.
-    for (iree_host_size_t i = 0; i < len; ++i) {
-      const uint8_t a = i < stored_len ? (uint8_t)stored[i] : 0u;
-      const uint8_t b =
-          (query.data && i < query.size) ? (uint8_t)query.data[i] : 0u;
-      diff |= (uint8_t)(a ^ b);
-    }
-    diff |= 1u;
+  uint8_t diff = (uint8_t)((stored_len != len) | (query.size != len) |
+                           (query.data == NULL));
+  for (iree_host_size_t i = 0; i < len; ++i) {
+    const uint8_t a = i < stored_len ? (uint8_t)stored[i] : 0u;
+    const uint8_t b =
+        (query.data && i < query.size) ? (uint8_t)query.data[i] : 0u;
+    diff |= (uint8_t)(a ^ b);
   }
   return diff == 0u;
 }
@@ -209,6 +212,22 @@ iree_status_t loom_serve_tap_store_put(
   if (!byte_length) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "tap capture span must be nonempty");
+  }
+  const iree_host_size_t element_size =
+      loom_serve_tap_dtype_element_size(metadata->dtype);
+  if (element_size > 0) {
+    const uint64_t dim = (uint64_t)metadata->dim;
+    const uint64_t tokens = (uint64_t)metadata->token_count;
+    if (dim > UINT64_MAX / (uint64_t)element_size ||
+        tokens > UINT64_MAX / (dim * (uint64_t)element_size) ||
+        (uint64_t)byte_length != tokens * dim * (uint64_t)element_size) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "tap capture byte length %" PRIdsz
+          " does not match token_count=%" PRIu32 " dim=%" PRIu32
+          " dtype=%" PRIu32,
+          byte_length, metadata->token_count, metadata->dim, metadata->dtype);
+    }
   }
   if (byte_length > store->max_total_bytes) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,

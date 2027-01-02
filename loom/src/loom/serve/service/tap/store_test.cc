@@ -37,11 +37,16 @@ iree_status_t TrackingCtl(void* self, iree_allocator_command_t command,
   }
   const bool was_null = (!inout_ptr || *inout_ptr == nullptr);
   iree_status_t status = sys.ctl(sys.self, command, params, inout_ptr);
-  if (iree_status_is_ok(status) && inout_ptr && *inout_ptr) {
+  if (iree_status_is_ok(status) && inout_ptr) {
     if (command == IREE_ALLOCATOR_COMMAND_MALLOC ||
         command == IREE_ALLOCATOR_COMMAND_CALLOC ||
         (command == IREE_ALLOCATOR_COMMAND_REALLOC && was_null)) {
-      state->live_allocs.fetch_add(1);
+      if (*inout_ptr != nullptr) {
+        state->live_allocs.fetch_add(1);
+      }
+    } else if (command == IREE_ALLOCATOR_COMMAND_REALLOC && !was_null &&
+               *inout_ptr == nullptr) {
+      state->live_allocs.fetch_sub(1);
     }
   }
   return status;
@@ -279,6 +284,62 @@ TEST_F(TapStoreTest, TtlExpiryOverflowAndLruBudgetSafety) {
   EXPECT_EQ(loom_serve_tap_store_total_bytes(store), 0u);
 
   loom_serve_text_capture_release(cap);
+  loom_serve_tap_store_destroy(store);
+}
+
+TEST_F(TapStoreTest, ValidatesByteLengthAgainstMetadataAndHandlesExtremeTime) {
+  loom_serve_tap_store_options_t opts = {};
+  opts.ttl_ns = 100;
+  loom_serve_tap_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_tap_store_create(&opts, alloc_, &store));
+
+  // Byte length mismatch for F32 metadata.
+  loom_serve_text_capture_t* bad_cap = MakeCapture(8192);
+  auto bad_meta = MakeMeta("thinker-a", &dev_a_, 24, 2048,
+                           LOOM_SERVE_TAP_DTYPE_F32, 2);
+  char id[LOOM_SERVE_TAP_ID_MAX_BYTES] = {};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_tap_store_put(store, 0, bad_cap, 0,
+                                                 &bad_meta, id, sizeof(id)));
+
+  // Overflowing token_count * dim * sizeof(float).
+  auto ovf_meta = MakeMeta("thinker-a", &dev_a_, 24, UINT32_MAX,
+                           LOOM_SERVE_TAP_DTYPE_F32, UINT32_MAX);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_tap_store_put(store, 0, bad_cap, 0,
+                                                 &ovf_meta, id, sizeof(id)));
+  loom_serve_text_capture_release(bad_cap);
+
+  // Extreme signed timestamp subtraction must not trigger signed overflow.
+  loom_serve_text_capture_t* cap = MakeCapture(8192);
+  auto meta = MakeMeta("thinker-a", &dev_a_, 24, 2048,
+                       LOOM_SERVE_TAP_DTYPE_F32, 1);
+  const iree_time_t min_t = std::numeric_limits<iree_time_t>::min();
+  IREE_ASSERT_OK(
+      loom_serve_tap_store_put(store, min_t, cap, 0, &meta, id, sizeof(id)));
+  loom_serve_text_capture_release(cap);
+  loom_serve_text_capture_t* got = nullptr;
+  iree_host_size_t span_index = 0;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_NOT_FOUND,
+      loom_serve_tap_store_acquire(
+          store, std::numeric_limits<iree_time_t>::max(),
+          iree_make_cstring_view(id), &dev_a_, 24, 2048,
+          LOOM_SERVE_TAP_DTYPE_F32, &got, &span_index, nullptr));
+
+  // TrackingCtl accounts for realloc(size=0) returning null.
+  void* ptr = nullptr;
+  IREE_ASSERT_OK(iree_allocator_malloc(alloc_, 32, &ptr));
+  ASSERT_NE(ptr, nullptr);
+  const int64_t before = state_.live_allocs.load();
+  iree_status_t st = iree_allocator_realloc(alloc_, 0, &ptr);
+  if (iree_status_is_ok(st) && ptr != nullptr) {
+    iree_allocator_free(alloc_, ptr);
+  } else {
+    iree_status_ignore(st);
+  }
+  EXPECT_LE(state_.live_allocs.load(), before);
+
   loom_serve_tap_store_destroy(store);
 }
 

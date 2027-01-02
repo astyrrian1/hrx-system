@@ -25,6 +25,10 @@ extern "C" {
 #define LOOM_SERVE_TAP_STORE_DEFAULT_MAX_ENTRIES 8u
 #define LOOM_SERVE_TAP_STORE_DEFAULT_TTL_NS (30ull * 1000000000ull)
 #define LOOM_SERVE_TAP_STORE_DEFAULT_MAX_TOTAL_BYTES (64ull * 1024ull * 1024ull)
+#define LOOM_SERVE_TAP_DTYPE_F32 0u
+
+// Returns element size in bytes for a recognized tap dtype, or 0 if unknown.
+iree_host_size_t loom_serve_tap_dtype_element_size(uint32_t dtype);
 
 // Immutable producer metadata bound to every cached tap entry and validated on
 // acquire to prevent cross-device or shape/layer confusion.
