@@ -93,6 +93,11 @@ typedef enum loom_serve_text_mode_e {
 loom_serve_text_mode_t loom_serve_text_model_mode(
     const loom_serve_text_model_t* model);
 
+// True when the loaded source binds capture_epoch (required for ENCODE and
+// optional for GENERATE tap_capture).
+bool loom_serve_text_model_supports_capture(
+    const loom_serve_text_model_t* model);
+
 // Source-owned known-input validation and options before row admission. Tokens
 // are immutable parsed nonnegative int32 IDs; source owns their semantic
 // validity. The caller exclusively borrows the model VM and receives one owned

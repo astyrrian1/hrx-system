@@ -116,6 +116,10 @@ struct loom_serve_text_service_t {
   loom_serve_text_capture_snapshot_t* capture;
   // Optional native consumer for device-resident encode captures.
   loom_serve_text_capture_sink_t capture_sink;
+  // Optional server-owned tap store for HTTP tap_capture/X-Loom-Tap-Id.
+  struct loom_serve_tap_store_t* tap_store;
+  // Layer index recorded in tap_store metadata for captured hidden states.
+  uint32_t tap_layer;
   // Device-resident encode capture retained through output CPU release.
   loom_serve_text_capture_t* device_capture;
   // One delivery receipt retaining validated names through device readiness.

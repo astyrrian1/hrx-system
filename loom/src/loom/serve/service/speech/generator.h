@@ -68,6 +68,11 @@ typedef struct loom_serve_speech_generator_t {
   uint64_t batch_units;
   // Bounded prepared voice slots; zero selects source-owned static voice IDs.
   iree_host_size_t voice_capacity;
+  // Opaque owning device identity (loom_runtime_device_t*) for cross-service
+  // capture validation.
+  const void* device;
+  // Actual device conditioning buffer byte capacity reported by the model.
+  iree_device_size_t conditioning_capacity;
   // CPU preparation returns an owned request handle, with no device submission
   // or shared admission mutation. Source rejection returns OK with an owned
   // diagnostic in out_rejection; a non-OK function result is terminal. Either

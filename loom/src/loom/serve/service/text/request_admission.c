@@ -528,6 +528,8 @@ static bool loom_serve_text_defer_for_prefix(
       service->pending.prepared.request;
   if (!service->prefixes.capacity || pending->continuation.session ||
       pending->prefix.mode == LOOM_SERVE_TEXT_PENDING_PREFIX_REPLAY ||
+      iree_any_bit_set(pending->chat.flags,
+                       LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) ||
       loom_serve_text_pending_session_position(pending) ||
       pending->checkpoint) {
     return false;
@@ -733,6 +735,45 @@ iree_status_t loom_serve_text_complete_preparation(
   const bool withdrawn =
       iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) ||
       !loom_serve_text_sink_is_open(pending->sink);
+  if (!withdrawn && preparation.result.work == LOOM_SERVICE_WORK_COMPLETED &&
+      iree_any_bit_set(pending->chat.flags,
+                       LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE)) {
+    iree_status_t tap_error = iree_ok_status();
+    if (service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE) {
+      tap_error = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "tap_capture is only supported for generative text endpoints");
+    } else if (!service->tap_store) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "tap_capture requires server --tap_store_mb > 0");
+    } else if (!loom_serve_text_model_supports_capture(service->model)) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "model does not expose capture_epoch for tap_capture");
+    } else if (service->scheduling.schedule_mode !=
+               LOOM_SERVICE_TEXT_SCHEDULE_PACKED) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "tap_capture requires packed scheduling mode");
+    } else if (service->scheduling.draft_depth > 0) {
+      tap_error = iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "tap_capture is incompatible with speculative drafting");
+    } else if (!pending->input.count ||
+               pending->input.count > service->scheduling.chunk_size ||
+               pending->session_prefix_count > 0) {
+      tap_error = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "tap_capture requires a single-chunk unprefixed prefill within "
+          "chunk_size");
+    }
+    if (!iree_status_is_ok(tap_error)) {
+      preparation.result.work = LOOM_SERVICE_WORK_DECLINED;
+      iree_status_free(preparation.result.status);
+      preparation.result.status = tap_error;
+    }
+  }
   if (withdrawn || preparation.result.work != LOOM_SERVICE_WORK_COMPLETED) {
     loom_serve_text_end_prepared(service, preparation, withdrawn);
   } else {

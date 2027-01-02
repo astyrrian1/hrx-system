@@ -19,6 +19,8 @@
 extern "C" {
 #endif
 
+struct loom_serve_tap_store_t;
+
 typedef struct loom_serve_speech_service_options_t {
   // Deployment selector borrowed through service retirement.
   iree_string_view_t name;
@@ -30,6 +32,8 @@ typedef struct loom_serve_speech_service_options_t {
   loom_service_history_mode_t history_mode;
   // Optional trusted host observation of settled request failures.
   loom_service_request_diagnostic_sink_t diagnostic_sink;
+  // Optional server-owned tap store for HTTP tap_id conditioning.
+  struct loom_serve_tap_store_t* tap_store;
 } loom_serve_speech_service_options_t;
 
 typedef struct loom_serve_speech_service_t loom_serve_speech_service_t;

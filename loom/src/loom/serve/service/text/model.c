@@ -951,6 +951,11 @@ loom_serve_text_mode_t loom_serve_text_model_mode(
   return model->source.mode;
 }
 
+bool loom_serve_text_model_supports_capture(
+    const loom_serve_text_model_t* model) {
+  return model && !iree_vm_function_is_null(model->control.capture_epoch);
+}
+
 iree_status_t loom_serve_text_model_prepare_request(
     loom_serve_text_model_t* model, iree_vm_buffer_t* body, uint64_t request_id,
     iree_vm_buffer_t* tokens, iree_vm_buffer_t** out_options,
@@ -1335,11 +1340,21 @@ static iree_status_t loom_serve_text_model_submit_epoch_impl(
   IREE_RETURN_IF_ERROR(loom_serve_text_validate_verification_stops(
       model, span_count, verification_stops, &has_verification_stops));
   const bool encodes = model->source.mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  if (encodes != (out_capture || out_snapshot) ||
-      (encodes && (output_limits || continuation || has_verification_stops))) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "known-input encoding requires capture ownership "
-                            "without speculative continuation");
+  if (encodes) {
+    if (!(out_capture || out_snapshot) || output_limits || continuation ||
+        has_verification_stops) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "known-input encoding requires capture ownership "
+                              "without speculative continuation");
+    }
+  } else if (out_snapshot ||
+             (out_capture &&
+              (!loom_serve_text_model_supports_capture(model) ||
+               output_limits || continuation || has_verification_stops))) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "generative capture requires capture_epoch support without snapshot "
+        "or speculative continuation");
   }
   if (continuation && !output_limits) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -1589,7 +1604,7 @@ static iree_status_t loom_serve_text_model_submit_epoch_impl(
         span_count, input_count);
   }
   loom_serve_text_capture_t* capture = NULL;
-  if (encodes) {
+  if (encodes || out_capture) {
     status = loom_serve_text_control_capture(
         &model->control, &model->source, first.workload, span_count,
         iree_hal_buffer_byte_length(model->state.residual),

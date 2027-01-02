@@ -199,4 +199,52 @@ TEST_F(SpeechHttpTest, ReleaseFailureDoesNotPublishCompletion) {
   EXPECT_EQ(response.find("speech.audio.done"), std::string::npos);
 }
 
+TEST_F(SpeechHttpTest, TapStatusHeaderOmittedWhenNull) {
+  ASSERT_NO_FATAL_FAILURE(Allocate(false));
+  const float samples[] = {0.0f};
+  loom_serve_speech_block_t block = {
+      .frame_count = 1,
+      .samples = iree_make_const_byte_span(samples, sizeof(samples)),
+      .complete = true,
+  };
+  ASSERT_NO_FATAL_FAILURE(Publish(block, LOOM_SERVICE_PUBLICATION_MOVED));
+  std::string response;
+  ASSERT_NO_FATAL_FAILURE(Finish(&response));
+  EXPECT_EQ(response.find("HTTP/1.1 200 "), 0u) << response;
+  EXPECT_EQ(response.find("X-Loom-Tap-Status"), std::string::npos) << response;
+}
+
+TEST_F(SpeechHttpTest, TapStatusHeaderEmittedWhenSet) {
+  const char* statuses[] = {"hit", "miss-fallback"};
+  for (size_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(statuses[i]);
+    if (i > 0) {
+      ASSERT_NO_FATAL_FAILURE(TearDown());
+      ASSERT_NO_FATAL_FAILURE(SetUp());
+    }
+    const loom_serve_speech_http_profile_t profile = {
+        .native_pcm = true,
+        .event_stream = (i == 1),
+        .tap_status = statuses[i],
+    };
+    IREE_ASSERT_OK(loom_serve_speech_http_consumer_allocate_profile(
+        claim_, {24000, 1}, 1, profile, iree_allocator_system(), &consumer_));
+    claim_ = nullptr;
+    const float samples[] = {0.0f};
+    loom_serve_speech_block_t block = {
+        .frame_count = 1,
+        .samples = iree_make_const_byte_span(samples, sizeof(samples)),
+        .complete = true,
+    };
+    ASSERT_NO_FATAL_FAILURE(Publish(block, LOOM_SERVICE_PUBLICATION_MOVED));
+    std::string response;
+    ASSERT_NO_FATAL_FAILURE(Finish(&response));
+    EXPECT_EQ(response.find("HTTP/1.1 200 "), 0u) << response;
+    EXPECT_NE(response.find(std::string("X-Loom-Tap-Status: ") + statuses[i] +
+                            "\r\n"),
+              std::string::npos)
+        << response;
+  }
+}
+
 }  // namespace

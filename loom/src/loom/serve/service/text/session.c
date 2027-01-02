@@ -142,7 +142,10 @@ static loom_serve_text_response_t loom_serve_text_response_metadata(
               session->request.completed.accepted_draft_tokens,
           .draft_counts_known =
               !session->request.completed.draft_counts_unknown,
-      }};
+      },
+      .tap_id = session->request.tap_id[0]
+                    ? iree_make_cstring_view(session->request.tap_id)
+                    : iree_string_view_empty()};
 }
 
 iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,

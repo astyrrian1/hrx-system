@@ -6,6 +6,8 @@
 
 #include "loom/serve/service/text/http.h"
 
+#include "loom/serve/service/tap/store.h"
+
 #include <string.h>
 
 #include "loom/serve/http/json_error.h"
@@ -161,22 +163,61 @@ typedef struct loom_serve_text_http_consumer_t {
   loom_serve_text_http_stage_t stage;
   // CPU-written stage, published only after its finite borrower retires.
   iree_string_builder_t packet;
+  // Optional server-minted tap handle echoed as X-Loom-Tap-Id on HTTP head.
+  char tap_id[LOOM_SERVE_TAP_ID_MAX_BYTES];
+  iree_host_size_t tap_id_length;
+  // Consumer-owned response head and header storage (never stack-allocated).
+  iree_string_pair_t head_fields[2];
+  loom_serve_http_response_head_t head;
 } loom_serve_text_http_consumer_t;
 
-static loom_serve_http_response_head_t loom_serve_text_http_initial_head(
-    loom_serve_text_http_stage_t stage) {
-  if (stage == LOOM_SERVE_TEXT_HTTP_STAGE_EVENTS) {
-    return (loom_serve_http_response_head_t){
+static void loom_serve_text_http_refresh_head(
+    loom_serve_text_http_consumer_t* consumer) {
+  iree_host_size_t field_count = 0;
+  if (consumer->stage == LOOM_SERVE_TEXT_HTTP_STAGE_EVENTS) {
+    consumer->head_fields[field_count++] = loom_serve_text_http_no_cache[0];
+    if (consumer->tap_id_length) {
+      consumer->head_fields[field_count++] = (iree_string_pair_t){
+          .key = IREE_SV("X-Loom-Tap-Id"),
+          .value =
+              iree_make_string_view(consumer->tap_id, consumer->tap_id_length)};
+    }
+    consumer->head = (loom_serve_http_response_head_t){
         .status = LOOM_SERVE_HTTP_STATUS_OK,
         .content_type = IREE_SV("text/event-stream"),
-        .fields = {IREE_ARRAYSIZE(loom_serve_text_http_no_cache),
-                   loom_serve_text_http_no_cache},
+        .fields = {field_count, consumer->head_fields},
     };
+    return;
   }
-  return loom_serve_text_http_json_head(
-      stage == LOOM_SERVE_TEXT_HTTP_STAGE_ERROR
-          ? LOOM_SERVE_HTTP_STATUS_INTERNAL_SERVER_ERROR
-          : LOOM_SERVE_HTTP_STATUS_OK);
+  if (consumer->stage == LOOM_SERVE_TEXT_HTTP_STAGE_ERROR) {
+    consumer->head = loom_serve_text_http_json_head(
+        LOOM_SERVE_HTTP_STATUS_INTERNAL_SERVER_ERROR);
+    return;
+  }
+  if (consumer->tap_id_length) {
+    consumer->head_fields[field_count++] = (iree_string_pair_t){
+        .key = IREE_SV("X-Loom-Tap-Id"),
+        .value =
+            iree_make_string_view(consumer->tap_id, consumer->tap_id_length)};
+  }
+  consumer->head = (loom_serve_http_response_head_t){
+      .status = LOOM_SERVE_HTTP_STATUS_OK,
+      .content_type = IREE_SV("application/json"),
+      .fields = {field_count, field_count ? consumer->head_fields : NULL},
+  };
+}
+
+static void loom_serve_text_http_record_tap_id(
+    loom_serve_text_http_consumer_t* consumer,
+    const loom_serve_text_response_t* response) {
+  if (!response || !response->tap_id.size || consumer->tap_id_length ||
+      response->tap_id.size >= sizeof(consumer->tap_id)) {
+    return;
+  }
+  memcpy(consumer->tap_id, response->tap_id.data, response->tap_id.size);
+  consumer->tap_id[response->tap_id.size] = '\0';
+  consumer->tap_id_length = response->tap_id.size;
+  loom_serve_text_http_refresh_head(consumer);
 }
 
 static const iree_string_view_t loom_serve_text_http_error_prefix =
@@ -228,22 +269,22 @@ static bool loom_serve_text_http_blocked(const loom_serve_text_sink_t* base) {
   if (!consumer->claim) {
     return true;
   }
-  const loom_serve_http_response_head_t head =
-      loom_serve_text_http_initial_head(consumer->stage);
   return consumer->stage == LOOM_SERVE_TEXT_HTTP_STAGE_EVENTS
-             ? !loom_serve_http_claim_can_start_stream(consumer->claim, &head,
-                                                       packet_length)
-             : !loom_serve_http_claim_can_reply(consumer->claim, &head,
-                                                packet_length);
+             ? !loom_serve_http_claim_can_start_stream(
+                   consumer->claim, &consumer->head, packet_length)
+             : !loom_serve_http_claim_can_reply(consumer->claim,
+                                                &consumer->head, packet_length);
 }
 
 static iree_status_t loom_serve_text_http_begin(
     loom_serve_text_sink_t* base, const loom_serve_text_response_t* response) {
   loom_serve_text_http_consumer_t* consumer =
       (loom_serve_text_http_consumer_t*)base;
+  loom_serve_text_http_record_tap_id(consumer, response);
   IREE_RETURN_IF_ERROR(iree_string_builder_reserve(&consumer->packet, 16384));
   if (iree_any_bit_set(response->flags, LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM)) {
     consumer->stage = LOOM_SERVE_TEXT_HTTP_STAGE_EVENTS;
+    loom_serve_text_http_refresh_head(consumer);
     if (consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_COMPLETION) {
       return iree_ok_status();
     }
@@ -260,6 +301,7 @@ static iree_status_t loom_serve_text_http_append(
     iree_string_builder_t* scratch) {
   loom_serve_text_http_consumer_t* consumer =
       (loom_serve_text_http_consumer_t*)base;
+  loom_serve_text_http_record_tap_id(consumer, response);
   if (consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_COMPLETION) {
     return loom_serve_text_completion_event(
         response, output->text, iree_string_view_empty(), &consumer->packet);
@@ -283,6 +325,7 @@ static iree_status_t loom_serve_text_http_complete(
     iree_string_builder_t* scratch) {
   loom_serve_text_http_consumer_t* consumer =
       (loom_serve_text_http_consumer_t*)base;
+  loom_serve_text_http_record_tap_id(consumer, response);
   if (iree_any_bit_set(response->flags, LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM)) {
     if (consumer->protocol == LOOM_SERVE_TEXT_PROTOCOL_COMPLETION) {
       IREE_RETURN_IF_ERROR(
@@ -386,23 +429,22 @@ static iree_status_t loom_serve_text_http_publish(
   if (consumer->stream) {
     status = loom_serve_http_stream_send(consumer->stream, &body, &delivery);
   } else if (consumer->stage == LOOM_SERVE_TEXT_HTTP_STAGE_EVENTS) {
-    const loom_serve_http_response_head_t head =
-        loom_serve_text_http_initial_head(consumer->stage);
+    loom_serve_text_http_refresh_head(consumer);
     loom_serve_http_stream_t* stream = NULL;
     status = loom_serve_http_claim_start_event_stream(
-        consumer->claim, &head, &body, &stream, &delivery);
+        consumer->claim, &consumer->head, &body, &stream, &delivery);
     if (iree_status_is_ok(status) &&
         delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED) {
       consumer->claim = NULL;
       consumer->stream = stream;
     }
   } else {
-    const loom_serve_http_response_head_t head =
-        loom_serve_text_http_initial_head(consumer->stage);
+    loom_serve_text_http_refresh_head(consumer);
     bool delivered = false;
     loom_serve_http_claim_t* claim = consumer->claim;
     consumer->claim = NULL;
-    status = loom_serve_http_claim_reply(claim, &head, &body, &delivered);
+    status =
+        loom_serve_http_claim_reply(claim, &consumer->head, &body, &delivered);
     if (iree_status_is_ok(status)) {
       delivery = delivered ? LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED
                            : LOOM_SERVE_TRANSPORT_DELIVERY_CLOSED;
@@ -575,6 +617,7 @@ iree_status_t loom_serve_text_http_sink_allocate(
       .protocol = protocol,
   };
   iree_string_builder_initialize(host_allocator, &consumer->packet);
+  loom_serve_text_http_refresh_head(consumer);
   consumer->base.vtable = protocol == LOOM_SERVE_TEXT_PROTOCOL_SEQUENCE
                               ? &loom_serve_text_http_sequence_vtable
                               : &loom_serve_text_http_vtable;

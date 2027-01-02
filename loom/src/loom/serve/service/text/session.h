@@ -15,6 +15,7 @@
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/prefix_cache.h"
 #include "loom/serve/service/text/sequence.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/text/sink.h"
 #include "loom/service/inspection.h"
 #include "loom/service/outcome.h"
@@ -136,6 +137,10 @@ typedef struct loom_serve_text_session_t {
     // Terminal reason: stop, length, tool_calls, or error. NULL until
     // translation establishes a terminal result.
     const char* finish_reason;
+    // Optional NUL-terminated server-minted tap handle retained after prefill.
+    char tap_id[LOOM_SERVE_TAP_ID_MAX_BYTES];
+    // True once prefill tap capture has been attempted for this request.
+    bool tap_captured;
     // Monotonic application admission time; network framing is not included.
     iree_time_t start_time;
     // Wall-clock Unix seconds at response creation, fixed across every chunk.

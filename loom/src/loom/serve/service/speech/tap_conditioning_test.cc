@@ -336,6 +336,9 @@ loom_serve_speech_generator_t MakeMockGenerator(MockGeneratorState* st) {
       .block_capacity = 4,
       .request_capacity = 1,
       .batch_units = 1,
+      .conditioning_capacity =
+          LOOM_SERVE_SPEECH_TAP24_DATA_OFFSET +
+          LOOM_SERVE_SPEECH_TAP24_DATA_BYTES,
       .prepare = MockPrepare,
       .discard = MockDiscard,
       .try_admit = MockTryAdmit,
@@ -406,8 +409,6 @@ void StopService(loom_serve_speech_service_t* service) {
 TEST(TapConditioningTest, ZeroInitAndTextOnlyBackwardCompat) {
   loom_serve_speech_request_t empty = {};
   EXPECT_EQ(empty.conditioning.tap_capture, nullptr);
-  EXPECT_EQ(empty.conditioning.token_ids, nullptr);
-  EXPECT_EQ(empty.conditioning.token_count, 0u);
   loom_serve_speech_request_deinitialize(&empty);
 
   TrackingAllocatorState tracker;
@@ -537,14 +538,28 @@ TEST(TapConditioningTest, TryOpenConditionedRejectsNullAndInvalidWithoutMutating
       IREE_STATUS_INVALID_ARGUMENT,
       loom_serve_speech_service_try_open_conditioned(nullptr, &req, &stream));
 
+  loom_runtime_host_t* host = nullptr;
+  IREE_ASSERT_OK(loom_runtime_host_create(1, nullptr, nullptr,
+                                          iree_allocator_system(), &host));
+  MockGeneratorState gen_state;
+  IREE_ASSERT_OK(gen_state.InitSemaphores(host));
+  loom_serve_speech_service_options_t options = {
+      .name = IREE_SV("omni-talker"),
+      .pending_capacity = 2,
+  };
+  loom_serve_speech_service_t* service = nullptr;
+  IREE_ASSERT_OK(loom_serve_speech_service_allocate(
+      host, MakeMockGenerator(&gen_state), &options, nullptr,
+      iree_allocator_system(), &service));
+  InstallObserver(service);
+
   TrackingAllocatorState tracker;
   iree_allocator_t alloc = MakeTrackingAllocator(&tracker);
   IREE_ASSERT_OK(loom_serve_speech_request_initialize_text(
       IREE_SV("hi"), IREE_SV("default"), IREE_SV(""), 0, 1.0f, alloc, &req));
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_speech_service_try_open_conditioned(
-          reinterpret_cast<loom_serve_speech_service_t*>(0x1), &req, &stream));
+      loom_serve_speech_service_try_open_conditioned(service, &req, &stream));
   EXPECT_EQ(stream, nullptr);
 
   loom_serve_text_capture_t* cap = nullptr;
@@ -554,14 +569,17 @@ TEST(TapConditioningTest, TryOpenConditionedRejectsNullAndInvalidWithoutMutating
   loom_serve_text_capture_release(cap);
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_speech_service_try_open_conditioned(
-          reinterpret_cast<loom_serve_speech_service_t*>(0x1), &req, &stream));
+      loom_serve_speech_service_try_open_conditioned(service, &req, &stream));
   EXPECT_EQ(req.conditioning.tap_capture, cap);
   EXPECT_EQ(stream, nullptr);
 
   loom_serve_speech_request_deinitialize(&req);
   EXPECT_EQ(tracker.live_allocs.load(), 0);
   EXPECT_EQ(tracker.live_bytes.load(), 0);
+
+  StopService(service);
+  loom_serve_speech_service_free(service);
+  loom_runtime_host_release(host);
 }
 
 TEST(TapConditioningTest, ServiceNormalCompletionReleasesCaptureAfterChunk1) {

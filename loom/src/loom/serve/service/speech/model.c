@@ -1850,6 +1850,8 @@ loom_serve_speech_generator_t loom_serve_speech_model_generator(
       .request_capacity = model->request_capacity,
       .batch_units = model->batch_units,
       .voice_capacity = model->voice_capacity,
+      .device = model->owner,
+      .conditioning_capacity = model->conditioning_capacity,
       .prepare_voice = model->voice_capacity
                            ? loom_serve_speech_generator_prepare_voice
                            : NULL,

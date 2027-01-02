@@ -1085,6 +1085,7 @@ loom_cc_library(
         ":prefix_cache",
         ":sequence",
         ":sink",
+        "//loom/src/loom/serve/service/tap:store",
         "//loom/src/loom/runtime/host:clock",
         "//loom/src/loom/service:inspection",
         "//loom/src/loom/service:outcome",
@@ -1192,6 +1193,7 @@ loom_cc_library(
         ":lifecycle",
         ":sequence",
         ":sink",
+        "//loom/src/loom/serve/service/tap:store",
         "//loom/src/loom/serve/http:json_error",
         "//loom/src/loom/serve/transport/http:server",
         "//loom/src/loom/service:outcome",
@@ -1426,6 +1428,7 @@ loom_cc_library(
     deps = [
         ":admission",
         ":capture",
+        "//loom/src/loom/serve/service/tap:store",
         ":chat",
         ":checkpoint_control",
         ":checkpoint_http",

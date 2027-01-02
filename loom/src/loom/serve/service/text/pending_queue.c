@@ -327,6 +327,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
   session->request.input.origin = input_origin;
   loom_serve_text_prefix_request_initialize(prefix, &session->request.prefix);
   session->request.retained_count = retained_count;
+  session->request.tap_id[0] = 0;
+  session->request.tap_captured = false;
   session->request.start_time = iree_time_now();
   session->request.queue_duration =
       session->request.start_time - request.receipt.arrival_time;

@@ -425,4 +425,56 @@ INSTANTIATE_TEST_SUITE_P(
         RejectionCase{IREE_STATUS_INTERNAL, "HTTP/1.1 500 "},
         RejectionCase{IREE_STATUS_DATA_LOSS, "HTTP/1.1 500 "}));
 
+TEST_F(TextHttpFixture, TapIdHeaderJsonAndSse) {
+  AllocateSink();
+  response_.tap_id = IREE_SV("tap_0123456789abcdef0123456789abcdef");
+  IREE_ASSERT_OK(loom_serve_text_sink_begin(sink_, &response_));
+  IREE_ASSERT_OK(iree_string_builder_append_cstring(&content_, "ok"));
+  IREE_ASSERT_OK(loom_serve_text_sink_complete(
+      sink_, &response_, &content_, &reasoning_, &calls_, IREE_SV("stop"),
+      &scratch_));
+  Publish();
+  const std::string response = Finish();
+  EXPECT_EQ(response.find("HTTP/1.1 200 "), 0u) << response;
+  EXPECT_NE(response.find(
+                "X-Loom-Tap-Id: tap_0123456789abcdef0123456789abcdef\r\n"),
+            std::string::npos)
+      << response;
+}
+
+TEST_F(TextHttpFixture, TapIdHeaderOmittedWhenEmpty) {
+  AllocateSink();
+  response_.tap_id = iree_string_view_empty();
+  IREE_ASSERT_OK(loom_serve_text_sink_begin(sink_, &response_));
+  IREE_ASSERT_OK(iree_string_builder_append_cstring(&content_, "ok"));
+  IREE_ASSERT_OK(loom_serve_text_sink_complete(
+      sink_, &response_, &content_, &reasoning_, &calls_, IREE_SV("stop"),
+      &scratch_));
+  Publish();
+  const std::string response = Finish();
+  EXPECT_EQ(response.find("HTTP/1.1 200 "), 0u) << response;
+  EXPECT_EQ(response.find("X-Loom-Tap-Id"), std::string::npos) << response;
+}
+
+TEST_F(TextHttpFixture, TapIdHeaderEmittedOnSse) {
+  AllocateSink();
+  response_.flags = LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM;
+  response_.tap_id = IREE_SV("tap_fedcba9876543210fedcba9876543210");
+  IREE_ASSERT_OK(loom_serve_text_sink_begin(sink_, &response_));
+  Publish();
+  Append(LOOM_SERVE_TEXT_CHAT_OUTPUT_CONTENT, IREE_SV("hi"));
+  Publish();
+  IREE_ASSERT_OK(loom_serve_text_sink_complete(
+      sink_, &response_, &content_, &reasoning_, &calls_, IREE_SV("stop"),
+      &scratch_));
+  Publish();
+  const std::string response = Finish();
+  EXPECT_EQ(response.find("HTTP/1.1 200 "), 0u) << response;
+  EXPECT_NE(response.find("text/event-stream"), std::string::npos) << response;
+  EXPECT_NE(response.find(
+                "X-Loom-Tap-Id: tap_fedcba9876543210fedcba9876543210\r\n"),
+            std::string::npos)
+      << response;
+}
+
 }  // namespace

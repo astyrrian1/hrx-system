@@ -16,6 +16,8 @@
 extern "C" {
 #endif
 
+struct loom_serve_tap_store_t;
+
 typedef struct loom_serve_router_options_t {
   // Positive per-turn limit on new transport claims and, independently, on
   // previously held claims released into model admission and telemetry batches
@@ -27,6 +29,8 @@ typedef struct loom_serve_router_options_t {
   iree_host_size_t holding_capacity;
   // Application resources borrowed until the outer routing call returns.
   loom_serve_resources_t resources;
+  // Optional server-owned tap store trimmed on /v1/pools/trim.
+  struct loom_serve_tap_store_t* tap_store;
 } loom_serve_router_options_t;
 
 // Routes JSON request bodies by their model field and checkpoint operations by

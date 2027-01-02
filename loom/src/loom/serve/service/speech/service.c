@@ -13,6 +13,7 @@
 #include "loom/runtime/host/timer.h"
 #include "loom/runtime/parameter/telemetry.h"
 #include "loom/serve/service/endpoint.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/speech/http.h"
 #include "loom/serve/service/speech/stream.h"
 #include "loom/serve/service/speech/voice_http.h"
@@ -89,6 +90,9 @@ typedef struct loom_serve_speech_row_t {
   bool cancelled;
   // Explicit source handle, transferred to model teardown on terminal failure.
   void* invocation;
+  // True while this row still carries an un-uploaded tap capture. At most one
+  // such row is admitted into any single speech batch turn.
+  bool has_pending_tap;
   // CPU-published EOF for the current encoded block.
   bool last_block;
   // The encoded block contains waveform frames, not only source progress.
@@ -847,6 +851,9 @@ static void loom_serve_speech_collect(loom_serve_speech_service_t* service,
       const uint64_t submit_ns = iree_time_now() - submit_start;
       for (iree_host_size_t i = 0; i < service->batch.count; ++i) {
         service->batch.rows[i]->job.statistics.submit_ns += submit_ns;
+        if (iree_status_is_ok(service->status)) {
+          service->batch.rows[i]->has_pending_tap = false;
+        }
       }
       if (iree_status_is_ok(service->status)) {
         loom_serve_speech_batch_event(service,
@@ -988,6 +995,7 @@ static void loom_serve_speech_assign(
     const loom_serve_speech_pending_t* pending) {
   row->consumer = pending->consumer;
   row->job = pending->job;
+  row->has_pending_tap = (pending->job.request.conditioning.tap_capture != NULL);
   row->phase = SPEECH_ROW_QUEUED;
   ++service->occupied_count;
 }
@@ -1029,16 +1037,20 @@ static void loom_serve_speech_enqueue(loom_serve_speech_service_t* service,
 }
 
 static iree_status_t loom_serve_speech_validate_conditioning(
+    const loom_serve_speech_service_t* service,
     const loom_serve_speech_conditioning_t* cond) {
   if (!cond->tap_capture) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "conditioned speech request requires tap_capture");
   }
+  if (!service->generator.conditioning_capacity) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "speech model has no conditioning buffer");
+  }
   iree_device_size_t data_bytes = 0;
   IREE_RETURN_IF_ERROR(loom_serve_speech_tap24_validate_buffer(
-      (iree_device_size_t)LOOM_SERVE_SPEECH_TAP24_DATA_OFFSET +
-          LOOM_SERVE_SPEECH_TAP24_DATA_BYTES,
-      cond->tap_dim, cond->tap_tokens, &data_bytes));
+      service->generator.conditioning_capacity, cond->tap_dim, cond->tap_tokens,
+      &data_bytes));
   if (cond->tap_span >= loom_serve_text_capture_span_count(cond->tap_capture)) {
     return iree_make_status(
         IREE_STATUS_OUT_OF_RANGE,
@@ -1065,8 +1077,8 @@ iree_status_t loom_serve_speech_service_try_open(
                             "speech service is stopping");
   }
   if (request->conditioning.tap_capture) {
-    IREE_RETURN_IF_ERROR(
-        loom_serve_speech_validate_conditioning(&request->conditioning));
+    IREE_RETURN_IF_ERROR(loom_serve_speech_validate_conditioning(
+        service, &request->conditioning));
   }
   loom_serve_speech_row_t* row = NULL;
   if (!loom_serve_speech_can_admit(service, &row)) {
@@ -1104,7 +1116,7 @@ iree_status_t loom_serve_speech_service_try_open_conditioned(
         "conditioned speech open requires non-null service, request, and output");
   }
   IREE_RETURN_IF_ERROR(
-      loom_serve_speech_validate_conditioning(&request->conditioning));
+      loom_serve_speech_validate_conditioning(service, &request->conditioning));
   return loom_serve_speech_service_try_open(service, request, out_stream);
 }
 
@@ -1312,6 +1324,94 @@ static void loom_serve_speech_accept(void* self, loom_serve_http_claim_t* claim,
                                       parsed.status);
     return;
   }
+  pending.job.request.profile.tap_status = NULL;
+  const iree_string_view_t tap_id =
+      iree_string_builder_view(&pending.job.request.tap_id);
+  if (tap_id.size) {
+    if (iree_string_builder_size(&pending.job.request.instructions) != 0) {
+      loom_serve_speech_job_deinitialize(service, &pending.job);
+      loom_serve_speech_decline(
+          service, claim, &pending.job, LOOM_SERVE_HTTP_STATUS_BAD_REQUEST,
+          IREE_SV("instructions cannot be combined with tap_id"));
+      return;
+    }
+    loom_serve_text_capture_t* capture = NULL;
+    iree_host_size_t span_index = 0;
+    loom_serve_tap_metadata_t tap_meta = {0};
+    iree_status_t tap_status =
+        service->options.tap_store
+            ? loom_serve_tap_store_acquire(
+                  service->options.tap_store, iree_time_now(), tap_id,
+                  service->generator.device, LOOM_SERVE_SPEECH_TAP24_LAYER,
+                  LOOM_SERVE_SPEECH_TAP24_DIM,
+                  LOOM_SERVE_SPEECH_TAP24_DTYPE_F32, &capture, &span_index,
+                  &tap_meta)
+            : iree_make_status(IREE_STATUS_NOT_FOUND,
+                               "tap store not configured");
+    if (iree_status_is_ok(tap_status)) {
+      const iree_hal_buffer_ref_t span_ref =
+          loom_serve_text_capture_span(capture, span_index);
+      const uint64_t expected_bytes =
+          (uint64_t)tap_meta.token_count * (uint64_t)tap_meta.dim * 4u;
+      if (tap_meta.token_count && span_ref.length == expected_bytes &&
+          (span_ref.length % LOOM_SERVE_SPEECH_TAP24_STRIDE_BYTES) == 0) {
+        tap_status = loom_serve_speech_request_attach_tap_capture(
+            &pending.job.request, capture, span_index, tap_meta.layer,
+            tap_meta.dim, tap_meta.token_count);
+        if (iree_status_is_ok(tap_status)) {
+          tap_status = loom_serve_speech_validate_conditioning(
+              service, &pending.job.request.conditioning);
+        }
+      } else {
+        tap_status = iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "tap24 span length %" PRIdsz " does not match metadata",
+            span_ref.length);
+      }
+      loom_serve_text_capture_release(capture);
+      if (iree_status_is_ok(tap_status)) {
+        pending.job.request.profile.tap_status = "hit";
+      } else {
+        loom_serve_text_capture_release(
+            pending.job.request.conditioning.tap_capture);
+        memset(&pending.job.request.conditioning, 0,
+               sizeof(pending.job.request.conditioning));
+        if (!pending.job.request.tap_optional) {
+          loom_serve_speech_job_deinitialize(service, &pending.job);
+          loom_serve_speech_admission_error(service, claim, &pending.job,
+                                            LOOM_SERVICE_WORK_DECLINED,
+                                            tap_status);
+          return;
+        }
+        iree_status_ignore(tap_status);
+        pending.job.request.profile.tap_status = "miss-fallback";
+      }
+    } else if (iree_status_is_not_found(tap_status)) {
+      iree_status_ignore(tap_status);
+      if (!pending.job.request.tap_optional) {
+        loom_serve_speech_job_deinitialize(service, &pending.job);
+        loom_serve_speech_decline(service, claim, &pending.job,
+                                  LOOM_SERVE_HTTP_STATUS_NOT_FOUND,
+                                  IREE_SV("tap_id not found or expired"));
+        return;
+      }
+      memset(&pending.job.request.conditioning, 0,
+             sizeof(pending.job.request.conditioning));
+      pending.job.request.profile.tap_status = "miss-fallback";
+    } else {
+      if (!pending.job.request.tap_optional) {
+        loom_serve_speech_job_deinitialize(service, &pending.job);
+        loom_serve_speech_admission_error(service, claim, &pending.job,
+                                          LOOM_SERVICE_WORK_DECLINED,
+                                          tap_status);
+        return;
+      }
+      iree_status_ignore(tap_status);
+      memset(&pending.job.request.conditioning, 0,
+             sizeof(pending.job.request.conditioning));
+      pending.job.request.profile.tap_status = "miss-fallback";
+    }
+  }
   iree_status_t status = loom_serve_speech_voice_registry_capture(
       &service->voices, iree_string_builder_view(&pending.job.request.voice),
       &pending.job.voice);
@@ -1515,6 +1615,7 @@ static void loom_serve_speech_schedule(loom_serve_speech_service_t* service,
   }
   loom_serve_speech_row_t* queued = NULL;
   service->batch.count = 0;
+  bool batch_has_tap = false;
   const iree_time_t now = iree_time_now();
   for (iree_host_size_t i = 0; i < service->generator.request_capacity; ++i) {
     const iree_host_size_t index =
@@ -1526,6 +1627,13 @@ static void loom_serve_speech_schedule(loom_serve_speech_service_t* service,
     }
     if (row->phase == SPEECH_ROW_READY && !row->cancelled &&
         loom_serve_speech_observe_ready(row, now)) {
+      // At most one un-uploaded tap capture may share one cohort slot.
+      if (row->has_pending_tap) {
+        if (batch_has_tap) {
+          continue;
+        }
+        batch_has_tap = true;
+      }
       service->batch.rows[service->batch.count++] = row;
     }
   }

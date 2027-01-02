@@ -51,6 +51,8 @@ typedef struct loom_serve_speech_http_consumer_t {
   loom_serve_speech_format_t format;
   // Response head borrowed from this receipt through terminal delivery.
   loom_serve_http_response_head_t head;
+  // Backing header fields referenced by head.fields.values.
+  iree_string_pair_t head_fields[2];
   // Content type storage for the two decimal uint32_t geometry fields.
   char media_type[sizeof("audio/pcm;rate=4294967295;channels=4294967295")];
   // Maximum encoded bytes in one waveform publication.
@@ -472,15 +474,30 @@ iree_status_t loom_serve_speech_http_consumer_allocate_profile(
                            : LOOM_SERVE_SPEECH_HTTP_PCM,
       .format = format,
   };
+  consumer->head_fields[0] = loom_serve_speech_http_no_store[0];
+  iree_host_size_t field_count = 1;
+  if (profile.tap_status) {
+    consumer->head_fields[field_count++] = (iree_string_pair_t){
+        .key = IREE_SV("X-Loom-Tap-Status"),
+        .value = iree_make_cstring_view(profile.tap_status),
+    };
+  }
   if (event_stream) {
-    consumer->head = loom_serve_speech_http_head(IREE_SV("text/event-stream"));
+    consumer->head = (loom_serve_http_response_head_t){
+        .status = LOOM_SERVE_HTTP_STATUS_OK,
+        .content_type = IREE_SV("text/event-stream"),
+        .fields = {field_count, consumer->head_fields},
+    };
     iree_string_builder_initialize(host_allocator, &consumer->event_storage);
   } else {
     snprintf(consumer->media_type, sizeof(consumer->media_type),
              "audio/pcm;rate=%" PRIu32 ";channels=%" PRIu32, format.sample_rate,
              format.channels);
-    consumer->head = loom_serve_speech_http_head(
-        iree_make_cstring_view(consumer->media_type));
+    consumer->head = (loom_serve_http_response_head_t){
+        .status = LOOM_SERVE_HTTP_STATUS_OK,
+        .content_type = iree_make_cstring_view(consumer->media_type),
+        .fields = {field_count, consumer->head_fields},
+    };
   }
   iree_string_builder_initialize_with_storage(
       (char*)(consumer + 1), capacity + 1, &consumer->response);

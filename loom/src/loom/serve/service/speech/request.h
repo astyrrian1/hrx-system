@@ -37,10 +37,6 @@ struct loom_serve_text_capture_t;
 // Optional native-only conditioning attached to a speech request.
 // Zero-initialized for standard UTF-8 Speech ABI v2 requests.
 typedef struct loom_serve_speech_conditioning_t {
-  // Optional borrowed token IDs accompanying tap_capture.
-  const int32_t* token_ids;
-  // Number of elements in token_ids.
-  iree_host_size_t token_count;
   // Optional retained Thinker capture carrying TAP_LAYER=24 hidden states.
   struct loom_serve_text_capture_t* tap_capture;
   // Cohort span ordinal within tap_capture.
@@ -59,6 +55,9 @@ typedef struct loom_serve_speech_http_profile_t {
   bool native_pcm;
   // Frame PCM16 blocks as server-sent events.
   bool event_stream;
+  // Optional static X-Loom-Tap-Status value ("hit" or "miss-fallback").
+  // NULL omits the header so standard requests match upstream responses.
+  const char* tap_status;
 } loom_serve_speech_http_profile_t;
 
 // Owned synthesis input, independent of tokenization and voice conditioning.
@@ -75,6 +74,10 @@ typedef struct loom_serve_speech_request_t {
   float speed;
   // HTTP waveform geometry and framing, independent of model controls.
   loom_serve_speech_http_profile_t profile;
+  // Optional server-minted Thinker tap handle parsed from HTTP JSON "tap_id".
+  iree_string_builder_t tap_id;
+  // When true (default), missing/expired tap_id falls back unconditioned.
+  bool tap_optional;
   // Optional native-only Thinker tap_24 conditioning; zero for ABI v2 text.
   loom_serve_speech_conditioning_t conditioning;
 } loom_serve_speech_request_t;

@@ -1263,9 +1263,10 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"stream_options",
        LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
       {"media_io_kwargs",
-       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL}};
-  // Only native transport and resource controls are decoded here. Source
-  // receives the complete request and owns its model-specific options.
+       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"tap_capture", LOOM_SERVE_TEXT_CHAT_BOOL | LOOM_SERVE_TEXT_CHAT_NULL}};
+  // Only native transport, resource, and opt-in TAP bridge controls are
+  // decoded here. Source receives the complete request for model options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
       document.object, IREE_ARRAYSIZE(fields), fields));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[1]));
@@ -1292,6 +1293,9 @@ static iree_status_t loom_serve_text_chat_request_render(
   }
   if (fields[2].value.data && fields[2].type == IREE_JSON_VALUE_TYPE_TRUE) {
     history->chat->flags |= LOOM_SERVE_TEXT_REQUEST_FLAG_STREAM;
+  }
+  if (fields[8].value.data && fields[8].type == IREE_JSON_VALUE_TYPE_TRUE) {
+    history->chat->flags |= LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE;
   }
   const iree_string_view_t limit =
       fields[5].value.data ? fields[5].value : fields[4].value;

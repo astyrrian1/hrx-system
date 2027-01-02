@@ -33,6 +33,8 @@ enum loom_serve_text_request_flag_bits_e {
   LOOM_SERVE_TEXT_REQUEST_FLAG_IGNORE_EOS = 1u << 3,
   // Validate and count the input. No image payload will reach a projector.
   LOOM_SERVE_TEXT_REQUEST_FLAG_COUNT_INPUT = 1u << 4,
+  // Retain the prefill device capture in the server tap store and emit X-Loom-Tap-Id.
+  LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE = 1u << 5,
 };
 typedef uint32_t loom_serve_text_request_flags_t;
 

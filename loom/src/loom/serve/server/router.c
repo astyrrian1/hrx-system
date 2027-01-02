@@ -27,6 +27,7 @@
 #include "loom/serve/server/maintenance.h"
 #include "loom/serve/service/endpoint.h"
 #include "loom/serve/service/inspection.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/transport/http/multipart.h"
 #include "loom/service/kind.h"
 #include "loom/service/telemetry/record.h"
@@ -104,6 +105,8 @@ typedef struct loom_serve_router_t {
   loom_serve_http_live_t* live;
   // Immutable borrowed resource view, outliving the outer routing call.
   loom_serve_resources_t resources;
+  // Optional server-owned tap store trimmed on /v1/pools/trim.
+  loom_serve_tap_store_t* tap_store;
   // Shared-proactor expiry, joined before this owner's wake target disappears.
   loom_serve_maintenance_t maintenance;
   // Maximum claims per turn, independent of model batch sizes.
@@ -978,6 +981,19 @@ static iree_status_t loom_serve_router_trim(
     status = loom_serve_resources_write_program_trim(&router->resources,
                                                      resource_index, &output);
   } else {
+    if (router->tap_store) {
+      const loom_runtime_pool_binding_t* bindings =
+          loom_runtime_device_group_pool_bindings(group);
+      const iree_host_size_t device_count =
+          loom_runtime_device_group_count(group);
+      const uint64_t device_mask = bindings[resource_index].device_mask;
+      for (iree_host_size_t d = 0; d < device_count && d < 64; ++d) {
+        if (device_mask & (1ull << d)) {
+          loom_serve_tap_store_trim_device(
+              router->tap_store, loom_runtime_device_group_at(group, d));
+        }
+      }
+    }
     status = loom_runtime_pool_trim(
         loom_runtime_device_group_pool_at(group, resource_index), target_bytes);
     if (!iree_status_is_ok(status)) {
@@ -1658,6 +1674,10 @@ static iree_status_t loom_serve_router_route(loom_serve_router_t* router,
           return loom_serve_http_response_management_error(
               router->server, claim, status, output);
         }
+        if (unregister && router->tap_store) {
+          loom_serve_tap_store_invalidate_model(router->tap_store,
+                                                state->service.name);
+        }
         return loom_serve_router_send_model(
             router, state, claim,
             unregister || state->deactivating_components
@@ -1879,6 +1899,7 @@ iree_status_t loom_serve_router_run(iree_task_executor_t* executor,
       .host_allocator = host_allocator,
       .server = server,
       .resources = options.resources,
+      .tap_store = options.tap_store,
       .request_capacity = options.request_quota,
       .held = {.capacity = options.holding_capacity},
       .logs = {.capacity =

@@ -394,7 +394,8 @@ static iree_status_t loom_serve_speech_registration_prepare(
           .name = configuration->name,
           .pending_capacity = configuration->pending_requests,
           .heartbeat_interval = registration->options->heartbeat_interval,
-          .diagnostic_sink = registration->options->diagnostic_sink};
+          .diagnostic_sink = registration->options->diagnostic_sink,
+          .tap_store = registration->options->tap_store};
       status = loom_serve_speech_service_allocate(
           loom_runtime_device_host(registration->device),
           loom_serve_speech_model_generator(registration->model),
@@ -816,7 +817,8 @@ static iree_status_t loom_serve_text_registration_prepare(
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
         .continuation_epochs = text->continuation_epochs,
-        .diagnostic_sink = registration->options->diagnostic_sink};
+        .diagnostic_sink = registration->options->diagnostic_sink,
+        .tap_store = registration->options->tap_store};
     status = loom_serve_text_service_allocate(
         registration->model, &options, registration->stream,
         registration->host_allocator, &registration->service);

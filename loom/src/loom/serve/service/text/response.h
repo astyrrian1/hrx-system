@@ -60,6 +60,8 @@ typedef struct loom_serve_text_response_t {
   } usage;
   // Completed work and request-observed model intervals.
   loom_serve_text_timings_t timings;
+  // Optional server-minted tap handle (e.g. "tap_<16-hex>") for X-Loom-Tap-Id.
+  iree_string_view_t tap_id;
 } loom_serve_text_response_t;
 
 // Appends the shared identity prefix of one JSON response object.

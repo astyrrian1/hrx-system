@@ -35,6 +35,8 @@ typedef struct loom_serve_speech_fields_t {
 #define SPEECH_STRING (1u << IREE_JSON_VALUE_TYPE_STRING)
 #define SPEECH_NUMBER (1u << IREE_JSON_VALUE_TYPE_NUMBER)
 #define SPEECH_OBJECT (1u << IREE_JSON_VALUE_TYPE_OBJECT)
+#define SPEECH_BOOL   ((1u << IREE_JSON_VALUE_TYPE_TRUE) | (1u << IREE_JSON_VALUE_TYPE_FALSE))
+#define SPEECH_NULL (1u << IREE_JSON_VALUE_TYPE_NULL)
 
 static iree_status_t loom_serve_speech_request_validate(
     iree_string_view_t input, iree_string_view_t voice,
@@ -149,7 +151,18 @@ static iree_status_t loom_serve_speech_select_format(
 static iree_status_t loom_serve_speech_request_decode(
     iree_string_view_t object, iree_string_view_t model,
     iree_allocator_t host_allocator, loom_serve_speech_request_t* request) {
-  enum { INPUT, VOICE, INSTRUCTIONS, MODEL, SPEED, SEED, FORMAT, STREAM };
+  enum {
+    INPUT,
+    VOICE,
+    INSTRUCTIONS,
+    MODEL,
+    SPEED,
+    SEED,
+    FORMAT,
+    STREAM,
+    TAP_ID,
+    TAP_OPTIONAL,
+  };
   loom_serve_speech_field_t values[] = {
       {"input", SPEECH_STRING},
       {"voice", SPEECH_STRING | SPEECH_OBJECT},
@@ -158,7 +171,9 @@ static iree_status_t loom_serve_speech_request_decode(
       {"speed", SPEECH_NUMBER},
       {"seed", SPEECH_NUMBER | SPEECH_STRING},
       {"response_format", SPEECH_STRING},
-      {"stream_format", SPEECH_STRING}};
+      {"stream_format", SPEECH_STRING},
+      {"tap_id", SPEECH_STRING | SPEECH_NULL},
+      {"tap_optional", SPEECH_BOOL | SPEECH_NULL}};
   loom_serve_speech_fields_t fields = {IREE_ARRAYSIZE(values), values};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
       object, loom_serve_speech_field_visit, &fields));
@@ -214,6 +229,15 @@ static iree_status_t loom_serve_speech_request_decode(
   if (values[INSTRUCTIONS].value.data) {
     IREE_RETURN_IF_ERROR(loom_serve_speech_decode_string(
         values[INSTRUCTIONS].value, &request->instructions));
+  }
+  if (values[TAP_ID].value.data &&
+      values[TAP_ID].type == IREE_JSON_VALUE_TYPE_STRING) {
+    IREE_RETURN_IF_ERROR(
+        loom_serve_speech_decode_string(values[TAP_ID].value, &request->tap_id));
+  }
+  if (values[TAP_OPTIONAL].value.data &&
+      values[TAP_OPTIONAL].type == IREE_JSON_VALUE_TYPE_FALSE) {
+    request->tap_optional = false;
   }
   return loom_serve_speech_request_validate(
       iree_string_builder_view(&request->input),
@@ -316,6 +340,7 @@ void loom_serve_speech_request_deinitialize(
   iree_string_builder_deinitialize(&request->input);
   iree_string_builder_deinitialize(&request->voice);
   iree_string_builder_deinitialize(&request->instructions);
+  iree_string_builder_deinitialize(&request->tap_id);
   memset(request, 0, sizeof(*request));
 }
 
@@ -329,6 +354,8 @@ iree_status_t loom_serve_speech_request_initialize_text(
   iree_string_builder_initialize(host_allocator, &out_request->input);
   iree_string_builder_initialize(host_allocator, &out_request->voice);
   iree_string_builder_initialize(host_allocator, &out_request->instructions);
+  iree_string_builder_initialize(host_allocator, &out_request->tap_id);
+  out_request->tap_optional = true;
   out_request->seed = seed;
   out_request->speed = speed;
   iree_status_t status =
@@ -362,6 +389,8 @@ loom_service_preparation_result_t loom_serve_speech_request_initialize(
   iree_string_builder_initialize(host_allocator, &out_request->input);
   iree_string_builder_initialize(host_allocator, &out_request->voice);
   iree_string_builder_initialize(host_allocator, &out_request->instructions);
+  iree_string_builder_initialize(host_allocator, &out_request->tap_id);
+  out_request->tap_optional = true;
   out_request->speed = 1.0f;
   status = loom_serve_speech_request_decode(object, model, host_allocator,
                                             out_request);

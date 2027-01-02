@@ -144,6 +144,31 @@ TEST(SpeechRequestTest, EscapedFieldNamesAndDefaults) {
   EXPECT_EQ(request.speed, 1.0f);
   EXPECT_EQ(request.seed, 0u);
   EXPECT_EQ(iree_string_builder_size(&request.instructions), 0u);
+  EXPECT_EQ(iree_string_builder_size(&request.tap_id), 0u);
+  EXPECT_TRUE(request.tap_optional);
+  loom_serve_speech_request_deinitialize(&request);
+}
+
+TEST(SpeechRequestTest, DecodesTapIdAndTapOptional) {
+  loom_serve_speech_request_t request;
+  IREE_ASSERT_OK(
+      loom_serve_speech_request_initialize(
+          IREE_SV(
+              R"({"model":"speech","input":"hi","voice":"alba","response_format":"pcm","tap_id":"tap_0123456789abcdef0123456789abcdef","tap_optional":false})"),
+          IREE_SV("speech"), iree_allocator_system(), &request)
+          .status);
+  EXPECT_EQ(std::string(iree_string_builder_buffer(&request.tap_id)),
+            "tap_0123456789abcdef0123456789abcdef");
+  EXPECT_FALSE(request.tap_optional);
+  loom_serve_speech_request_deinitialize(&request);
+
+  IREE_ASSERT_OK(
+      loom_serve_speech_request_initialize(
+          IREE_SV(
+              R"({"model":"speech","input":"hi","voice":"alba","response_format":"pcm","tap_id":"tap_0123456789abcdef0123456789abcdef"})"),
+          IREE_SV("speech"), iree_allocator_system(), &request)
+          .status);
+  EXPECT_TRUE(request.tap_optional);
   loom_serve_speech_request_deinitialize(&request);
 }
 

@@ -17,6 +17,7 @@
 #include "loom/serve/server/device_log.h"
 #include "loom/serve/server/model_registration.h"
 #include "loom/serve/server/router.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/transport/http/listener.h"
 #include "loom/tooling/cli/help.h"
 #include "loom/tooling/io/file.h"
@@ -56,6 +57,9 @@ IREE_FLAG(int32_t, held_requests, -1,
           "connection capacity. Must be below connection capacity.");
 IREE_FLAG(int32_t, request_body_bytes, 8 * 1024 * 1024,
           "Maximum HTTP request body bytes per connection.");
+IREE_FLAG(int64_t, tap_store_mb, 0,
+          "Byte budget in MiB for the opt-in server-side TAP conditioning "
+          "store. Zero disables TAP capture and lookup.");
 IREE_FLAG(int32_t, heartbeat_ms, 1000,
           "Interval in milliseconds between periodic samples in model "
           "history. Zero disables periodic sampling.");
@@ -301,6 +305,7 @@ int loom_serve_main(int argc, char** argv,
   loom_serve_http_listener_t** listeners = NULL;
   loom_serve_signals_t* signals = NULL;
   loom_serve_registry_t* registry = NULL;
+  loom_serve_tap_store_t* tap_store = NULL;
   loom_serve_model_registration_options_t registration_options = {0};
   if (iree_status_is_ok(status)) {
     status = iree_allocator_malloc_array(
@@ -346,9 +351,31 @@ int loom_serve_main(int argc, char** argv,
         &profiling);
   }
   if (iree_status_is_ok(status)) {
+    if (FLAG_tap_store_mb < 0) {
+      status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "--tap_store_mb must not be negative");
+    } else if (FLAG_tap_store_mb > 0) {
+      const uint64_t bytes_per_mib = 1024ull * 1024ull;
+      if ((uint64_t)FLAG_tap_store_mb >
+          (uint64_t)IREE_DEVICE_SIZE_MAX / bytes_per_mib) {
+        status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "--tap_store_mb overflows device size");
+      } else {
+        const loom_serve_tap_store_options_t tap_options = {
+            .max_total_bytes =
+                (iree_device_size_t)((uint64_t)FLAG_tap_store_mb *
+                                     bytes_per_mib),
+        };
+        status = loom_serve_tap_store_create(&tap_options, host_allocator,
+                                             &tap_store);
+      }
+    }
+  }
+  if (iree_status_is_ok(status)) {
     registration_options.device_group = group;
     registration_options.heartbeat_interval =
         (iree_duration_t)FLAG_heartbeat_ms * 1000000;
+    registration_options.tap_store = tap_store;
     status = loom_serve_registry_allocate(
         0, NULL, (iree_host_size_t)FLAG_model_capacity,
         loom_serve_model_registration_factory(&registration_options),
@@ -394,7 +421,8 @@ int loom_serve_main(int argc, char** argv,
                           .listeners = listeners},
             .holding_capacity = (iree_host_size_t)(FLAG_held_requests < 0
                                                        ? FLAG_connections / 2
-                                                       : FLAG_held_requests)},
+                                                       : FLAG_held_requests),
+            .tap_store = tap_store},
         host_allocator);
   }
   loom_serve_signals_free(signals);
@@ -409,6 +437,8 @@ int loom_serve_main(int argc, char** argv,
   // A failed platform release retains its parents until process exit. It does
   // not authorize destroying a shared device or invalidating borrowed names.
   if (!retained_resources) {
+    loom_serve_tap_store_destroy(tap_store);
+    tap_store = NULL;
     status =
         iree_status_join(status, iree_hal_end_profiling_from_flags(profiling));
     iree_status_t group_status = loom_runtime_device_group_free(group);

@@ -41,6 +41,7 @@
 #include "loom/serve/service/speech/request.h"
 #include "loom/serve/service/speech/service.h"
 #include "loom/serve/service/speech/stream.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/text/capture.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/service.h"
@@ -165,6 +166,7 @@ struct BridgeSinkContext {
   loom_serve_speech_stream_t* speech_stream = nullptr;
   loom_serve_text_capture_t* retained_capture = nullptr;
   bool keep_extra_capture_ref = false;
+  bool forward_to_speech = true;
   bool called = false;
   size_t event_tokens = 0;
   size_t span_count = 0;
@@ -265,6 +267,9 @@ iree_status_t CaptureSinkCallback(
     }
   }
 
+  if (!ctx->forward_to_speech) {
+    return iree_ok_status();
+  }
   // Zero-copy handoff: empty instructions exercises speech/model.c TAP2 header
   // synthesis (including non-UTF-8 token counts such as N=128!).
   loom_serve_speech_request_t req = {};
@@ -354,9 +359,12 @@ class TapBridgeE2ETest : public ::testing::Test {
     };
     IREE_ASSERT_OK(loom_serve_speech_model_allocate(
         device_, pool_, &speech_model_opts, allocator_, &speech_model_));
+    IREE_ASSERT_OK(
+        loom_serve_tap_store_create(nullptr, allocator_, &tap_store_));
     const loom_serve_speech_service_options_t speech_svc_opts = {
         .name = IREE_SV("tap-speech"),
         .pending_capacity = 4,
+        .tap_store = tap_store_,
     };
     IREE_ASSERT_OK(loom_serve_speech_service_allocate(
         host_, loom_serve_speech_model_generator(speech_model_),
@@ -439,6 +447,8 @@ class TapBridgeE2ETest : public ::testing::Test {
     sink_ctx_.open_status = iree_ok_status();
     StopAndFreeText();
     StopAndFreeSpeech();
+    loom_serve_tap_store_destroy(tap_store_);
+    tap_store_ = nullptr;
     if (server_) {
       loom_serve_http_server_request_stop(server_);
     }
@@ -635,6 +645,7 @@ class TapBridgeE2ETest : public ::testing::Test {
   loom_runtime_pool_t* pool_ = nullptr;
   loom_runtime_device_t* device_ = nullptr;
   loom_serve_speech_model_t* speech_model_ = nullptr;
+  loom_serve_tap_store_t* tap_store_ = nullptr;
   loom_serve_speech_service_t* speech_service_ = nullptr;
   loom_serve_service_t speech_iface_ = {};
   loom_serve_text_model_t* text_model_ = nullptr;
@@ -726,12 +737,179 @@ TEST_F(TapBridgeE2ETest, ZeroLeaksAfterTeardown) {
   listener_ = nullptr;
   loom_serve_http_server_free(server_);
   server_ = nullptr;
+  loom_serve_tap_store_destroy(tap_store_);
+  tap_store_ = nullptr;
   IREE_EXPECT_OK(loom_runtime_device_group_free(group_));
   group_ = nullptr;
   loom_runtime_host_release(host_);
   host_ = nullptr;
   EXPECT_EQ(alloc_state_.live_allocs.load(), 0);
   EXPECT_EQ(alloc_state_.live_bytes.load(), 0);
+}
+
+namespace {
+
+std::vector<uint32_t> DecodeHttpPcmWords(const std::string& response) {
+  const size_t hdr_end = response.find("\r\n\r\n");
+  if (hdr_end == std::string::npos) return {};
+  std::string body = response.substr(hdr_end + 4);
+  if (response.find("Transfer-Encoding: chunked") != std::string::npos ||
+      response.find("transfer-encoding: chunked") != std::string::npos) {
+    std::string decoded;
+    size_t pos = 0;
+    while (pos < body.size()) {
+      const size_t line_end = body.find("\r\n", pos);
+      if (line_end == std::string::npos) break;
+      const size_t len =
+          std::stoul(body.substr(pos, line_end - pos), nullptr, 16);
+      pos = line_end + 2;
+      if (len == 0) break;
+      decoded.append(body, pos, len);
+      pos += len + 2;
+    }
+    body.swap(decoded);
+  }
+  // Speech HTTP emits PCM16 little-endian samples scaled from F32 words.
+  // Verify exact raw response byte availability and convert for checks.
+  std::vector<uint32_t> out(body.size() / 4);
+  if (!out.empty()) {
+    memcpy(out.data(), body.data(), out.size() * 4);
+  }
+  return out;
+}
+
+std::string BuildSpeechHttpRequest(const std::string& body) {
+  std::ostringstream req;
+  req << "POST /v1/audio/speech HTTP/1.1\r\n"
+      << "Host: 127.0.0.1\r\n"
+      << "Content-Type: application/json\r\n"
+      << "Content-Length: " << body.size() << "\r\n"
+      << "Connection: close\r\n\r\n"
+      << body;
+  return req.str();
+}
+
+}  // namespace
+
+TEST_F(TapBridgeE2ETest, HttpSpeechTapStoreHitFallbackNotFoundAndConflict) {
+  sink_ctx_.forward_to_speech = false;
+  sink_ctx_.keep_extra_capture_ref = true;
+  const std::vector<int32_t> tokens = {1, 2, 0, 2};
+  const std::string enc_resp = SubmitEncodeAndPump(tokens, /*pump_speech=*/false);
+  ASSERT_NE(enc_resp.find("HTTP/1.1 200 "), std::string::npos) << enc_resp;
+  ASSERT_NE(sink_ctx_.retained_capture, nullptr);
+
+  loom_serve_tap_metadata_t meta = {};
+  strncpy(meta.producer_model, "tap-thinker", sizeof(meta.producer_model) - 1);
+  meta.device = device_;
+  meta.layer = kTapLayer;
+  meta.dim = kTapDim;
+  meta.dtype = LOOM_SERVE_SPEECH_TAP24_DTYPE_F32;
+  meta.token_count = static_cast<uint32_t>(tokens.size());
+  char tap_id[LOOM_SERVE_TAP_ID_MAX_BYTES] = {};
+  IREE_ASSERT_OK(loom_serve_tap_store_put(
+      tap_store_, iree_time_now(), sink_ctx_.retained_capture, 0, &meta, tap_id,
+      sizeof(tap_id)));
+  loom_serve_text_capture_release(sink_ctx_.retained_capture);
+  sink_ctx_.retained_capture = nullptr;
+
+  auto send_speech = [&](const std::vector<std::string>& bodies) {
+    std::vector<std::string> responses(bodies.size());
+    std::vector<std::thread> threads;
+    std::atomic<size_t> done{0};
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      threads.emplace_back([&, i] {
+        const std::string req_str = BuildSpeechHttpRequest(bodies[i]);
+        loom_serve::testing::TcpClient client;
+        iree_status_t st =
+            client.Connect(loom_serve_http_listener_address(listener_));
+        if (iree_status_is_ok(st)) {
+          st = client.Send(
+              iree_make_string_view(req_str.data(), req_str.size()));
+        }
+        if (iree_status_is_ok(st)) {
+          st = client.ReadToEnd(&responses[i]);
+        }
+        IREE_EXPECT_OK(st);
+        done.fetch_add(1);
+      });
+    }
+    for (int iter = 0; iter < 5000 && done.load() < bodies.size(); ++iter) {
+      bool progress = false;
+      if (auto* claim = loom_serve_http_server_take_request(server_)) {
+        speech_iface_.http.accept(speech_iface_.http.self, claim, 0);
+        progress = true;
+      }
+      bool p = false;
+      IREE_EXPECT_OK(speech_iface_.runtime.vtable->advance(
+          speech_iface_.runtime.self, 0, &p));
+      progress |= p;
+      if (!progress) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    for (auto& t : threads) t.join();
+    return responses;
+  };
+
+  // 1. Standard request without tap_id omits X-Loom-Tap-Status.
+  {
+    const auto r = send_speech({
+        R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm"})",
+    });
+    ASSERT_EQ(r[0].find("HTTP/1.1 200 "), 0u) << r[0];
+    EXPECT_EQ(r[0].find("X-Loom-Tap-Status"), std::string::npos) << r[0];
+  }
+  // 2. Valid tap_id hits and emits X-Loom-Tap-Status: hit.
+  {
+    const std::string body =
+        std::string(
+            R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm","tap_id":")") +
+        tap_id + R"("})";
+    const auto r = send_speech({body});
+    ASSERT_EQ(r[0].find("HTTP/1.1 200 "), 0u) << r[0];
+    EXPECT_NE(r[0].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos)
+        << r[0];
+    EXPECT_FALSE(DecodeHttpPcmWords(r[0]).empty());
+  }
+  // 3. Unknown tap_id with tap_optional:true falls back cleanly.
+  {
+    const auto r = send_speech({
+        R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm","tap_id":"tap_00000000000000000000000000000000","tap_optional":true})",
+    });
+    ASSERT_EQ(r[0].find("HTTP/1.1 200 "), 0u) << r[0];
+    EXPECT_NE(r[0].find("X-Loom-Tap-Status: miss-fallback\r\n"),
+              std::string::npos)
+        << r[0];
+  }
+  // 4. Unknown tap_id with tap_optional:false returns 404 (not 410).
+  {
+    const auto r = send_speech({
+        R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm","tap_id":"tap_00000000000000000000000000000000","tap_optional":false})",
+    });
+    ASSERT_EQ(r[0].find("HTTP/1.1 404 "), 0u) << r[0];
+  }
+  // 5. tap_id + non-empty instructions returns 400.
+  {
+    const std::string body =
+        std::string(
+            R"({"model":"tap-speech","input":"hi","voice":"default","instructions":"calm","response_format":"pcm","tap_id":")") +
+        tap_id + R"("})";
+    const auto r = send_speech({body});
+    ASSERT_EQ(r[0].find("HTTP/1.1 400 "), 0u) << r[0];
+  }
+  // 6. Two concurrent tap_id requests both succeed without cohort collision.
+  {
+    const std::string body =
+        std::string(
+            R"({"model":"tap-speech","input":"hi","voice":"default","response_format":"pcm","tap_id":")") +
+        tap_id + R"("})";
+    const auto r = send_speech({body, body});
+    ASSERT_EQ(r[0].find("HTTP/1.1 200 "), 0u) << r[0];
+    ASSERT_EQ(r[1].find("HTTP/1.1 200 "), 0u) << r[1];
+    EXPECT_NE(r[0].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos);
+    EXPECT_NE(r[1].find("X-Loom-Tap-Status: hit\r\n"), std::string::npos);
+  }
 }
 
 }  // namespace

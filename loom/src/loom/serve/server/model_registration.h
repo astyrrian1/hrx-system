@@ -15,6 +15,8 @@
 extern "C" {
 #endif
 
+struct loom_serve_tap_store_t;
+
 typedef struct loom_serve_model_registration_options_t {
   // Borrowed application group and host, surviving every registration
   // operation.
@@ -23,6 +25,8 @@ typedef struct loom_serve_model_registration_options_t {
   iree_duration_t heartbeat_interval;
   // Optional trusted host observation of settled request failures.
   loom_service_request_diagnostic_sink_t diagnostic_sink;
+  // Optional server-owned tap store shared across text and speech services.
+  struct loom_serve_tap_store_t* tap_store;
 } loom_serve_model_registration_options_t;
 
 // All managed service kinds share the task pool and optional diagnostic sink.

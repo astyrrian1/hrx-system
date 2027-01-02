@@ -16,6 +16,7 @@
 #include "loom/runtime/host/readiness.h"
 #include "loom/runtime/wake.h"
 #include "loom/serve/service/endpoint.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/text/admission.h"
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/checkpoint_http.h"
@@ -375,6 +376,8 @@ static iree_host_size_t loom_serve_text_pre_media_limit(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
   if (!service->prefixes.capacity ||
+      iree_any_bit_set(session->request.chat.flags,
+                       LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) ||
       session->mode != LOOM_SERVE_TEXT_MODE_GENERATE ||
       session->request.prefix.created.entry ||
       (session->request.retained_count &&
@@ -425,13 +428,25 @@ static void loom_serve_text_prepare_ready(loom_serve_text_service_t* service,
   if (!sink) {
     return;
   }
+  const bool defer_for_tap =
+      service->tap_store != NULL &&
+      loom_serve_text_model_supports_capture(service->model) &&
+      session->mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+      session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+      iree_any_bit_set(session->request.chat.flags,
+                       LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
+      !session->request.tap_captured;
   loom_service_publication_t publication = LOOM_SERVICE_PUBLICATION_CLOSED;
   if (session->request.publication.stage != LOOM_SERVE_TEXT_OUTPUT_DISCARD &&
       loom_serve_text_sink_is_open(sink)) {
-    iree_status_t status = loom_serve_text_sink_publish(sink, &publication);
-    if (!iree_status_is_ok(status)) {
-      loom_serve_text_session_fail_delivery(session, status);
-      publication = LOOM_SERVICE_PUBLICATION_CLOSED;
+    if (defer_for_tap) {
+      publication = LOOM_SERVICE_PUBLICATION_EMPTY;
+    } else {
+      iree_status_t status = loom_serve_text_sink_publish(sink, &publication);
+      if (!iree_status_is_ok(status)) {
+        loom_serve_text_session_fail_delivery(session, status);
+        publication = LOOM_SERVICE_PUBLICATION_CLOSED;
+      }
     }
   }
   if (publication == LOOM_SERVICE_PUBLICATION_CLOSED) {
@@ -526,7 +541,33 @@ static iree_status_t loom_serve_text_try_submit_epoch(
   loom_runtime_residency_admission_t admission;
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  if (encodes && service->capture_sink.callback) {
+  bool wants_gen_tap = false;
+  if (!encodes) {
+    for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+      const loom_serve_text_session_t* session =
+          service->sessions[service->epoch.spans[i].row_index];
+      if (service->epoch.prefill[i] &&
+          iree_any_bit_set(session->request.chat.flags,
+                           LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
+          !session->request.tap_captured) {
+        if (!service->tap_store ||
+            !loom_serve_text_model_supports_capture(service->model) ||
+            service->scheduling.schedule_mode !=
+                LOOM_SERVICE_TEXT_SCHEDULE_PACKED ||
+            (continuation && continuation->span_count) ||
+            service->epoch.proposal_count || service->epoch.device_epochs == 2 ||
+            session->request.input.offset != 0 ||
+            service->epoch.spans[i].token_count !=
+                session->request.input.count) {
+          return iree_make_status(
+              IREE_STATUS_FAILED_PRECONDITION,
+              "tap_capture epoch cannot be split, continued, or speculated");
+        }
+        wants_gen_tap = true;
+      }
+    }
+  }
+  if ((encodes && service->capture_sink.callback) || wants_gen_tap) {
     IREE_RETURN_IF_ERROR(loom_serve_text_model_try_submit_epoch(
         service->model, service->epoch.count, service->epoch.spans, NULL, NULL,
         &admission, &service->device_capture, &service->completion.frontier));
@@ -582,6 +623,7 @@ static bool loom_serve_text_prepare_epoch_rows(
 
 static iree_status_t loom_serve_text_submit_epoch(
     loom_serve_text_service_t* service,
+    const loom_serve_text_epoch_options_t* epoch_options,
     const loom_serve_text_publication_admission_t* admission,
     iree_host_size_t token_limit, iree_host_size_t excluded,
     bool* out_submitted) {
@@ -595,7 +637,7 @@ static iree_status_t loom_serve_text_submit_epoch(
   loom_serve_text_continuation_t continuation;
   const iree_host_size_t cursor = service->cursor;
   service->cursor = loom_serve_text_epoch_prepare_publication(
-      &service->scheduling, rows, service->row_count, admission, token_limit,
+      epoch_options, rows, service->row_count, admission, token_limit,
       &service->epoch, &continuation);
   if (excluded < service->row_count) {
     service->cursor = loom_serve_text_limit_rotation(
@@ -732,16 +774,73 @@ static iree_status_t loom_serve_text_process_output(void* user_data) {
       } else {
         session->request.publication.stage = LOOM_SERVE_TEXT_OUTPUT_CONTENT;
       }
-    } else if (output->output_count) {
-      loom_serve_text_session_append_tokens(
-          session, service->lifecycle.name, output->output_count,
-          output->tokens, &service->scratch, &service->tool_calls,
-          &service->completion_scratch, iree_arena_allocator(&arena));
-    } else if (!session->request.chat.max_tokens &&
-               session->request.input.offset == session->request.input.count) {
-      loom_serve_text_session_complete_empty(session, service->lifecycle.name,
-                                             &service->scratch,
-                                             &service->tool_calls);
+    } else {
+      bool tap_failed = false;
+      if (service->epoch.prefill[i] &&
+          iree_any_bit_set(session->request.chat.flags,
+                           LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
+          !session->request.tap_captured &&
+          session->request.input.offset == session->request.input.count) {
+        iree_status_t put_status = iree_ok_status();
+        const iree_host_size_t span_tokens =
+            service->epoch.spans[i].token_count;
+        if (!service->device_capture || !service->tap_store) {
+          put_status = iree_make_status(
+              IREE_STATUS_INTERNAL,
+              "tap_capture completed without a device capture handle");
+        } else if (!span_tokens || span_tokens > UINT32_MAX ||
+                   service->lifecycle.name.size >=
+                       LOOM_SERVE_TAP_MODEL_NAME_MAX_BYTES) {
+          put_status = iree_make_status(
+              IREE_STATUS_INVALID_ARGUMENT,
+              "tap_capture metadata exceeds supported bounds");
+        } else {
+          const iree_hal_buffer_ref_t span_ref =
+              loom_serve_text_capture_span(service->device_capture, i);
+          const uint64_t row_bytes = (uint64_t)span_tokens * sizeof(float);
+          if (!span_ref.length || (span_ref.length % row_bytes) != 0 ||
+              (span_ref.length / row_bytes) > UINT32_MAX) {
+            put_status = iree_make_status(
+                IREE_STATUS_INVALID_ARGUMENT,
+                "tap_capture span length %" PRIdsz " is not aligned to %" PRIu64
+                " bytes",
+                span_ref.length, row_bytes);
+          } else {
+            loom_serve_tap_metadata_t metadata = {0};
+            memcpy(metadata.producer_model, service->lifecycle.name.data,
+                   service->lifecycle.name.size);
+            metadata.device = loom_serve_text_model_device(service->model);
+            metadata.layer = service->tap_layer;
+            metadata.dim = (uint32_t)(span_ref.length / row_bytes);
+            metadata.dtype = 0u;
+            metadata.token_count = (uint32_t)span_tokens;
+            put_status = loom_serve_tap_store_put(
+                service->tap_store, iree_time_now(), service->device_capture, i,
+                &metadata, session->request.tap_id,
+                sizeof(session->request.tap_id));
+          }
+        }
+        session->request.tap_captured = true;
+        if (!iree_status_is_ok(put_status)) {
+          session->request.tap_id[0] = '\0';
+          loom_serve_text_session_fail_delivery(session, put_status);
+          tap_failed = true;
+        }
+      }
+      if (!tap_failed) {
+        if (output->output_count) {
+          loom_serve_text_session_append_tokens(
+              session, service->lifecycle.name, output->output_count,
+              output->tokens, &service->scratch, &service->tool_calls,
+              &service->completion_scratch, iree_arena_allocator(&arena));
+        } else if (!session->request.chat.max_tokens &&
+                   session->request.input.offset ==
+                       session->request.input.count) {
+          loom_serve_text_session_complete_empty(
+              session, service->lifecycle.name, &service->scratch,
+              &service->tool_calls);
+        }
+      }
     }
   }
   iree_arena_deinitialize(&arena);
@@ -1122,6 +1221,8 @@ iree_status_t loom_serve_text_service_allocate(
       .model = model,
       .image = options->image,
       .capture_sink = options->capture_sink,
+      .tap_store = options->tap_store,
+      .tap_layer = options->tap_layer ? options->tap_layer : 24u,
       .lifecycle = {.name = options->name,
                     .diagnostic_sink = options->diagnostic_sink},
       .max_sessions = options->max_sessions,
@@ -1474,16 +1575,73 @@ static iree_status_t loom_serve_text_advance_work(
         LOOM_SERVICE_TEXT_PACKING_SEPARATE) {
       excluded = loom_serve_text_separate_ready(service, ready);
     }
+    // Isolate any ready tap_capture prefill so peer rows cannot split it or
+    // enable speculative/continuation epochs.
+    bool isolated_tap = false;
+    {
+      iree_host_size_t first_ready = service->row_count;
+      iree_host_size_t row = service->cursor;
+      for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+        if (ready[row].token_count) {
+          first_ready = row;
+          break;
+        }
+        row = row + 1 == service->row_count ? 0 : row + 1;
+      }
+      if (first_ready < service->row_count) {
+        const loom_serve_text_session_t* first_session =
+            service->sessions[first_ready];
+        const bool first_wants_tap =
+            first_session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+            iree_any_bit_set(first_session->request.chat.flags,
+                             LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
+            !first_session->request.tap_captured;
+        if (first_wants_tap) {
+          isolated_tap = true;
+          row = service->cursor;
+          for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+            if (row != first_ready && ready[row].token_count) {
+              if (excluded == service->row_count) {
+                excluded = row;
+              }
+              ready[row] = (loom_serve_ready_span_t){0};
+            }
+            row = row + 1 == service->row_count ? 0 : row + 1;
+          }
+        } else {
+          row = service->cursor;
+          for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+            if (ready[row].token_count) {
+              const loom_serve_text_session_t* s = service->sessions[row];
+              if (s->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+                  iree_any_bit_set(s->request.chat.flags,
+                                   LOOM_SERVE_TEXT_REQUEST_FLAG_TAP_CAPTURE) &&
+                  !s->request.tap_captured) {
+                if (excluded == service->row_count) {
+                  excluded = row;
+                }
+                ready[row] = (loom_serve_ready_span_t){0};
+              }
+            }
+            row = row + 1 == service->row_count ? 0 : row + 1;
+          }
+        }
+      }
+    }
     loom_serve_packed_span_t* spans = service->epoch.planning.first;
     const loom_serve_packing_admission_t first = loom_serve_admit_spans(
         service->row_count, ready, service->scheduling.token_capacity,
         service->scheduling.span_capacity, service->cursor, spans);
     if (first.span_count) {
+      loom_serve_text_epoch_options_t epoch_options = service->scheduling;
+      if (isolated_tap) {
+        epoch_options.continuation_epochs = 1;
+      }
       loom_serve_text_epoch_row_t* rows = service->epoch.planning.rows;
       const bool publication_prefill = loom_serve_text_prepare_epoch_rows(
           service, first.span_count, spans, rows);
       const loom_serve_text_publication_admission_t publication =
-          loom_serve_text_epoch_admit(&service->scheduling, rows,
+          loom_serve_text_epoch_admit(&epoch_options, rows,
                                       service->row_count, &first, spans,
                                       &service->epoch);
       const loom_serve_text_scheduling_quantum_demand_t demand = {
@@ -1497,7 +1655,8 @@ static iree_status_t loom_serve_text_advance_work(
               &service->scheduling_quantum.policy, &demand);
       bool submitted = false;
       status = loom_serve_text_submit_epoch(
-          service, &publication, selection.token_limit, excluded, &submitted);
+          service, &epoch_options, &publication, selection.token_limit,
+          excluded, &submitted);
       if (iree_status_is_ok(status) && submitted) {
         service->scheduling_quantum.publication =
             (loom_serve_text_scheduling_quantum_publication_t){demand,
