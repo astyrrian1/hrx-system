@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "loom/runtime/testing/worker_gate.h"
+#include "loom/serve/service/tap/store.h"
 #include "loom/serve/service/text/lifecycle.h"
 #include "loom/serve/service/text/service_test_fixture.h"
 
@@ -425,6 +426,124 @@ TEST_F(AdmissionServiceTest, CancellingOldestPreservesBorrowedTailPreparation) {
 
 TEST_F(AdmissionServiceTest, StopRetiresBorrowedTailPreparation) {
   CheckBorrowedProbeCancellation(OverlapAction::kStop);
+}
+
+class TapAdmissionServiceTest : public SourceTextServiceTest {
+ protected:
+  void SetUp() override {
+    SourceTextServiceTest::SetUp();
+    IREE_ASSERT_OK(
+        loom_serve_tap_store_create(&tap_options_, iree_allocator_system(),
+                                    &tap_store_));
+  }
+
+  void TearDown() override {
+    if (!torn_down_) {
+      SourceTextServiceTest::TearDown();
+  torn_down_ = true;
+      torn_down_ = true;
+    }
+    loom_serve_tap_store_destroy(tap_store_);
+    tap_store_ = nullptr;
+  }
+
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = SourceTextServiceTest::ModelOptions();
+    options.row_count = 2;
+    options.span_capacity = 2;
+    options.pool_capacity = 64;
+    options.checkpoint_capacity = 2;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = SourceTextServiceTest::ServiceOptions();
+    options.row_count = 2;
+    options.tap_store = tap_store_;
+    options.tap_layer = tap_layer_;
+    options.scheduling_quantum = scheduling_quantum_;
+    return options;
+  }
+
+  static std::string TapRequest(const std::string& prompt, size_t max_tokens,
+                                bool stream = false) {
+    return "{\"model\":\"fixture-text\",\"stream\":" +
+           std::string(stream ? "true" : "false") +
+           ",\"tap_capture\":true,\"max_tokens\":" +
+           std::to_string(max_tokens) + ",\"messages\":[" +
+           Message("user", prompt) + "]}";
+  }
+
+  loom_serve_tap_store_options_t tap_options_ = {};
+  uint32_t tap_layer_ = 24u;
+  iree_duration_t scheduling_quantum_ = 0;
+  bool torn_down_ = false;
+  loom_serve_tap_store_t* tap_store_ = nullptr;
+};
+
+TEST_F(TapAdmissionServiceTest, RejectsZeroTapLayer) {
+  tap_layer_ = 0u;
+  Start(16);
+  const std::string no_layer = Read(Send(TapRequest("abxa", 1)));
+  EXPECT_EQ(no_layer.find("HTTP/1.1 400 "), 0u) << no_layer;
+  EXPECT_NE(no_layer.find("tap_layer"), std::string::npos) << no_layer;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
+}
+
+TEST_F(TapAdmissionServiceTest, RejectsCheckpointBackedTapCapture) {
+  tap_layer_ = 24u;
+  Start(16);
+  const std::string seed = Read(Send(
+      Request(Message("user", "abxa"), 1), "X-Loom-Session: seed\r\n"));
+  ASSERT_EQ(seed.find("HTTP/1.1 200 "), 0u) << seed;
+  const std::string ckpt = Read(Send(
+      R"({"session":"seed","name":"cp0"})", "", "/v1/checkpoints", "POST"));
+  ASSERT_EQ(ckpt.find("HTTP/1.1 200 "), 0u) << ckpt;
+  const std::string bad =
+      Read(Send(TapRequest("baxa", 1), "X-Loom-Checkpoint: cp0\r\n"));
+  EXPECT_EQ(bad.find("HTTP/1.1 400 "), 0u) << bad;
+  EXPECT_NE(bad.find("unprefixed"), std::string::npos) << bad;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
+}
+
+TEST_F(TapAdmissionServiceTest,
+       ConcurrentDecodeWithSchedulingQuantumDoesNotSplitTapEpoch) {
+  scheduling_quantum_ = 1;  // Force aggressive quantum shrinking if contended.
+  Start(16);
+  const int decode_client = Send(Request(Message("user", "abxa"), 8));
+  const int tap_client = Send(TapRequest("abxabb", 1));
+  const std::string decode_resp = Read(decode_client);
+  const std::string tap_resp = Read(tap_client);
+  ASSERT_EQ(decode_resp.find("HTTP/1.1 200 "), 0u) << decode_resp;
+  ASSERT_EQ(tap_resp.find("HTTP/1.1 200 "), 0u) << tap_resp;
+  EXPECT_NE(tap_resp.find("X-Loom-Tap-Id: tap_"), std::string::npos)
+      << tap_resp;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 1u);
+}
+
+TEST_F(TapAdmissionServiceTest, TapStorePutFailureStagesHttpJsonError) {
+  loom_serve_tap_store_destroy(tap_store_);
+  tap_options_.max_total_bytes = 1;
+  IREE_ASSERT_OK(loom_serve_tap_store_create(
+      &tap_options_, iree_allocator_system(), &tap_store_));
+  Start(16);
+  const std::string resp = Read(Send(TapRequest("abxa", 1)));
+  ASSERT_EQ(resp.find("HTTP/1.1 500 "), 0u) << resp;
+  EXPECT_NE(resp.find("loom_output_error"), std::string::npos) << resp;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
+}
+
+TEST_F(TapAdmissionServiceTest, ServiceFreeInvalidatesStoredTapEntries) {
+  Start(16);
+  const std::string resp = Read(Send(TapRequest("abxa", 1)));
+  ASSERT_EQ(resp.find("HTTP/1.1 200 "), 0u) << resp;
+  EXPECT_NE(resp.find("X-Loom-Tap-Id: tap_"), std::string::npos) << resp;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 1u);
+  // Simulate registry retirement (S1-02): TearDown calls
+  // loom_serve_text_service_free(), which must invalidate model entries.
+  SourceTextServiceTest::TearDown();
+  torn_down_ = true;
+  EXPECT_EQ(loom_serve_tap_store_entry_count(tap_store_), 0u);
 }
 
 }  // namespace
