@@ -2221,32 +2221,103 @@ static void loom_view_region_merge_cached_child_writes(
   }
 }
 
-// Single bottom-up pass visiting every region and op at most once.
+typedef struct loom_view_region_summary_frame_t {
+  const loom_region_t* region;
+  bool expanded;
+} loom_view_region_summary_frame_t;
+
+// Single iterative bottom-up pass visiting every region and op at most once.
 static iree_status_t loom_view_region_compute_write_summaries(
-    loom_view_region_table_t* table, const loom_region_t* region,
+    loom_view_region_table_t* table, const loom_region_t* root,
     loom_view_region_write_summary_map_t* summaries) {
-  if (!region || loom_view_region_write_summary_lookup(summaries, region)) {
+  if (!root) {
     return iree_ok_status();
   }
-  loom_view_prior_write_state_t region_writes = {0};
-  for (uint16_t b = 0; b < region->block_count; ++b) {
-    const loom_block_t* block = loom_region_const_block(region, b);
-    const loom_op_t* op = NULL;
-    loom_block_for_each_op(block, op) {
-      if (op->region_count) {
-        loom_region_t* const* child_regions = loom_op_regions(op);
-        for (uint8_t i = 0; i < op->region_count; ++i) {
-          IREE_RETURN_IF_ERROR(loom_view_region_compute_write_summaries(
-              table, child_regions[i], summaries));
+  iree_arena_allocator_t* arena = table->expression_context->arena;
+  iree_allocator_t allocator = arena->block_pool->block_allocator;
+  loom_view_region_summary_frame_t inline_stack[64];
+  loom_view_region_summary_frame_t* stack = inline_stack;
+  iree_host_size_t capacity = IREE_ARRAYSIZE(inline_stack);
+  iree_host_size_t count = 1;
+  stack[0] = (loom_view_region_summary_frame_t){.region = root};
+  iree_status_t status = iree_ok_status();
+  while (count > 0 && iree_status_is_ok(status)) {
+    const loom_view_region_summary_frame_t frame = stack[count - 1];
+    if (!frame.expanded) {
+      if (loom_view_region_write_summary_lookup(summaries, frame.region)) {
+        --count;
+        continue;
+      }
+      stack[count - 1].expanded = true;
+      for (uint16_t b = 0;
+           b < frame.region->block_count && iree_status_is_ok(status); ++b) {
+        const loom_block_t* block = loom_region_const_block(frame.region, b);
+        const loom_op_t* op = NULL;
+        loom_block_for_each_op(block, op) {
+          if (!op->region_count) {
+            continue;
+          }
+          loom_region_t* const* child_regions = loom_op_regions(op);
+          for (uint8_t i = 0; i < op->region_count; ++i) {
+            const loom_region_t* child = child_regions[i];
+            if (!child ||
+                loom_view_region_write_summary_lookup(summaries, child)) {
+              continue;
+            }
+            if (count == capacity) {
+              const iree_host_size_t new_capacity = capacity * 2;
+              loom_view_region_summary_frame_t* new_stack = NULL;
+              status = iree_allocator_malloc_array(allocator, new_capacity,
+                                                   sizeof(*new_stack),
+                                                   (void**)&new_stack);
+              if (!iree_status_is_ok(status)) {
+                break;
+              }
+              memcpy(new_stack, stack, count * sizeof(*new_stack));
+              if (stack != inline_stack) {
+                iree_allocator_free(allocator, stack);
+              }
+              stack = new_stack;
+              capacity = new_capacity;
+            }
+            stack[count++] =
+                (loom_view_region_summary_frame_t){.region = child};
+          }
+          if (!iree_status_is_ok(status)) {
+            break;
+          }
         }
       }
-      IREE_RETURN_IF_ERROR(loom_view_region_summarize_op_direct_writes(
-          table, op, &region_writes));
-      loom_view_region_merge_cached_child_writes(summaries, op, &region_writes);
+      continue;
+    }
+    --count;
+    if (loom_view_region_write_summary_lookup(summaries, frame.region)) {
+      continue;
+    }
+    loom_view_prior_write_state_t region_writes = {0};
+    for (uint16_t b = 0;
+         b < frame.region->block_count && iree_status_is_ok(status); ++b) {
+      const loom_block_t* block = loom_region_const_block(frame.region, b);
+      const loom_op_t* op = NULL;
+      loom_block_for_each_op(block, op) {
+        status = loom_view_region_summarize_op_direct_writes(table, op,
+                                                             &region_writes);
+        if (!iree_status_is_ok(status)) {
+          break;
+        }
+        loom_view_region_merge_cached_child_writes(summaries, op,
+                                                   &region_writes);
+      }
+    }
+    if (iree_status_is_ok(status)) {
+      status = loom_view_region_write_summary_insert(
+          arena, summaries, frame.region, &region_writes);
     }
   }
-  return loom_view_region_write_summary_insert(
-      table->expression_context->arena, summaries, region, &region_writes);
+  if (stack != inline_stack) {
+    iree_allocator_free(allocator, stack);
+  }
+  return status;
 }
 
 static iree_status_t loom_view_region_collect_component_prior_writes(
