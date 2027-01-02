@@ -829,8 +829,65 @@ TEST(ImageTest, AudioWavRejectsPartialFramesAndRespectsCallerLimits) {
       .height = 16,
       .pixels = 256,
   };
-  EXPECT_FALSE(iree_status_is_ok(loom_service_media_image_input_initialize(
-      src_v, &tiny_limits, iree_allocator_system(), &input)));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_service_media_image_input_initialize(
+                            src_v, &tiny_limits, iree_allocator_system(),
+                            &input));
+
+  // Reject inconsistent block_align, byte_rate, oversized RIFF, and duplicate fmt.
+  std::string bad_ba = valid_mono;
+  bad_ba[32] = 4;  // block_align=4 instead of 2 for mono PCM16.
+  const std::string b64_ba = B64EncodeLocal(bad_ba);
+  loom_service_media_image_source_t src_ba = {
+      .value = iree_make_string_view(b64_ba.data(), b64_ba.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_ba, &limits, iree_allocator_system(), &input));
+
+  std::string bad_br = valid_mono;
+  bad_br[28] = 1;  // corrupt byte_rate.
+  const std::string b64_br = B64EncodeLocal(bad_br);
+  loom_service_media_image_source_t src_br = {
+      .value = iree_make_string_view(b64_br.data(), b64_br.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_br, &limits, iree_allocator_system(), &input));
+
+  std::string bad_riff = valid_mono;
+  bad_riff[4] = static_cast<char>(0xFF);
+  const std::string b64_riff = B64EncodeLocal(bad_riff);
+  loom_service_media_image_source_t src_riff = {
+      .value = iree_make_string_view(b64_riff.data(), b64_riff.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_riff, &limits, iree_allocator_system(), &input));
+
+  std::string dup_fmt = valid_mono;
+  dup_fmt.append("fmt \x10\x00\x00\x00", 8);
+  dup_fmt.append(valid_mono.data() + 20, 16);
+  const uint32_t dup_riff_size = static_cast<uint32_t>(dup_fmt.size() - 8);
+  dup_fmt[4] = static_cast<char>(dup_riff_size & 0xFF);
+  dup_fmt[5] = static_cast<char>((dup_riff_size >> 8) & 0xFF);
+  dup_fmt[6] = static_cast<char>((dup_riff_size >> 16) & 0xFF);
+  dup_fmt[7] = static_cast<char>((dup_riff_size >> 24) & 0xFF);
+  const std::string b64_dup = B64EncodeLocal(dup_fmt);
+  loom_service_media_image_source_t src_dup = {
+      .value = iree_make_string_view(b64_dup.data(), b64_dup.size()),
+      .format = LOOM_SERVICE_MEDIA_AUDIO_FORMAT_WAV,
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_service_media_image_input_initialize(
+          src_dup, &limits, iree_allocator_system(), &input));
 }
 
 }  // namespace

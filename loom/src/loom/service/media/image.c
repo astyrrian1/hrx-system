@@ -124,24 +124,36 @@ static iree_status_t loom_service_media_wav_parse(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "input_audio must be a valid RIFF/WAVE file");
   }
+  const uint32_t riff_size = iree_unaligned_load_le_u32(wav.data + 4);
+  if (riff_size < 12 || (iree_host_size_t)riff_size > wav.data_length - 8) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "WAV RIFF size exceeds payload size");
+  }
+  const iree_host_size_t riff_end = 8 + (iree_host_size_t)riff_size;
   bool have_fmt = false;
   bool have_data = false;
   uint16_t audio_format = 0;
   uint16_t channels = 0;
   uint32_t sample_rate = 0;
+  uint32_t byte_rate = 0;
+  uint16_t block_align = 0;
   uint16_t bits_per_sample = 0;
   iree_host_size_t data_offset = 0;
   iree_host_size_t data_length = 0;
   iree_host_size_t pos = 12;
-  while (pos + 8 <= wav.data_length) {
+  while (pos + 8 <= riff_end) {
     const uint8_t* hdr = wav.data + pos;
     const uint32_t chunk_len = iree_unaligned_load_le_u32(hdr + 4);
     const iree_host_size_t body = pos + 8;
-    if (chunk_len > wav.data_length - body) {
+    if (chunk_len > riff_end - body) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "WAV chunk length exceeds payload size");
     }
     if (memcmp(hdr, "fmt ", 4) == 0) {
+      if (have_fmt) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "WAV contains duplicate fmt chunk");
+      }
       if (chunk_len < 16) {
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "WAV fmt chunk is truncated");
@@ -149,16 +161,23 @@ static iree_status_t loom_service_media_wav_parse(
       audio_format = iree_unaligned_load_le_u16(wav.data + body);
       channels = iree_unaligned_load_le_u16(wav.data + body + 2);
       sample_rate = iree_unaligned_load_le_u32(wav.data + body + 4);
+      byte_rate = iree_unaligned_load_le_u32(wav.data + body + 8);
+      block_align = iree_unaligned_load_le_u16(wav.data + body + 12);
       bits_per_sample = iree_unaligned_load_le_u16(wav.data + body + 14);
       have_fmt = true;
     } else if (memcmp(hdr, "data", 4) == 0) {
+      if (have_data) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "WAV contains duplicate data chunk");
+      }
       data_offset = body;
       data_length = chunk_len;
       have_data = true;
-      if (have_fmt) break;
     }
     iree_host_size_t step = (iree_host_size_t)chunk_len + (chunk_len & 1u);
-    if (step > wav.data_length - body) break;
+    if (step > riff_end - body) {
+      break;
+    }
     pos = body + step;
   }
   if (!have_fmt || !have_data) {
@@ -173,6 +192,11 @@ static iree_status_t loom_service_media_wav_parse(
         "input_audio WAV must be 16 kHz mono or stereo 16-bit PCM");
   }
   const iree_host_size_t frame_bytes = (iree_host_size_t)channels * 2u;
+  if (block_align != frame_bytes ||
+      byte_rate != sample_rate * (uint32_t)frame_bytes) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "WAV fmt block_align or byte_rate is inconsistent");
+  }
   if ((data_length % frame_bytes) != 0) {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
