@@ -54,6 +54,10 @@ class TimerTest : public ::testing::Test {
     loom_runtime_timer_set_observer(&timer_, {Wake, this});
   }
 
+  void ClearObserver() {
+    loom_runtime_timer_set_observer(&timer_, {nullptr, nullptr});
+  }
+
   void Configure(iree_duration_t interval) {
     loom_runtime_timer_configure(&timer_, proactor_, interval);
   }
@@ -376,6 +380,28 @@ TEST_F(TimerTest, CancellationReceiptPermitsAddressReuse) {
     loom_runtime_timer_deinitialize(&timer_);
     Initialize();
   }
+}
+
+TEST_F(TimerTest, NullObserverDoesNotCrashOnStopAndRetire) {
+  ClearObserver();
+  Configure(1000000000LL);
+  bool progress = false;
+  bool tick = false;
+  IREE_ASSERT_OK(loom_runtime_timer_advance(&timer_, /*stopping=*/false,
+                                            /*enabled=*/true, &progress,
+                                            &tick));
+  IREE_ASSERT_OK(loom_runtime_timer_advance(&timer_, /*stopping=*/true,
+                                            /*enabled=*/false, &progress,
+                                            &tick));
+  while (loom_runtime_timer_is_pending(&timer_)) {
+    IREE_ASSERT_OK(iree_async_proactor_poll(
+        proactor_, iree_make_deadline(IREE_TIME_INFINITE_PAST + 10000000LL),
+        nullptr));
+    IREE_ASSERT_OK(loom_runtime_timer_advance(&timer_, /*stopping=*/true,
+                                              /*enabled=*/false, &progress,
+                                              &tick));
+  }
+  EXPECT_FALSE(loom_runtime_timer_is_pending(&timer_));
 }
 
 }  // namespace

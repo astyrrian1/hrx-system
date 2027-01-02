@@ -22,7 +22,9 @@ static void loom_runtime_timer_cancel_retired(void* user_data) {
   iree_slim_mutex_lock(&timer->mutex);
   timer->events.pending &= ~TIMER_CANCEL;
   timer->events.ready = true;
-  timer->observer.wake(timer->observer.user_data);
+  if (timer->observer.wake) {
+    timer->observer.wake(timer->observer.user_data);
+  }
   iree_slim_mutex_unlock(&timer->mutex);
 }
 
@@ -37,7 +39,9 @@ static void loom_runtime_timer_deadline_completed(
   const bool cancel_pending =
       iree_any_bit_set(timer->events.pending, TIMER_CANCEL);
   if (!cancel_pending) {
-    timer->observer.wake(timer->observer.user_data);
+    if (timer->observer.wake) {
+      timer->observer.wake(timer->observer.user_data);
+    }
   }
   iree_slim_mutex_unlock(&timer->mutex);
   if (cancel_pending) {
@@ -70,7 +74,9 @@ static void loom_runtime_timer_arm_received(
   timer->events.status = iree_status_join(timer->events.status, status);
   timer->events.pending &= ~TIMER_DEADLINE;
   timer->events.ready = true;
-  timer->observer.wake(timer->observer.user_data);
+  if (timer->observer.wake) {
+    timer->observer.wake(timer->observer.user_data);
+  }
   iree_slim_mutex_unlock(&timer->mutex);
 }
 
@@ -95,7 +101,9 @@ static void loom_runtime_timer_stop_received(
   iree_slim_mutex_lock(&timer->mutex);
   timer->events.pending &= ~TIMER_STOP;
   timer->events.ready = true;
-  timer->observer.wake(timer->observer.user_data);
+  if (timer->observer.wake) {
+    timer->observer.wake(timer->observer.user_data);
+  }
   iree_slim_mutex_unlock(&timer->mutex);
 }
 
