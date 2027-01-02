@@ -1150,7 +1150,7 @@ TEST(ModelConfigurationTest, ParsesOptionalTextTapLayer) {
   }
   loom_serve_model_configuration_t model;
   IREE_ASSERT_OK(loom_serve_model_configuration_load(
-      iree_make_cstring_view(path.c_str()), IREE_SV("tap-text"),
+      iree_make_cstring_view(path.c_str()), iree_string_view_empty(),
       iree_allocator_system(), &model));
   EXPECT_EQ(model.kind, LOOM_SERVICE_KIND_TEXT);
   EXPECT_EQ(model.text.tap_layer, 24u);
