@@ -1012,16 +1012,19 @@ TEST(RealtimeServiceTest, PingFloodIsCappedPerTurnAndPreservesPongs) {
       iree_allocator_system(), &pool));
   iree_async_proactor_t* proactor = nullptr;
   IREE_ASSERT_OK(iree_async_proactor_pool_get(pool, 0, &proactor));
+  auto sopts = loom_serve_http_server_options_default();
   loom_serve_http_server_t* server = nullptr;
   IREE_ASSERT_OK(loom_serve_http_server_allocate(
-      pool, &loom_serve_http_server_options_default(), iree_allocator_system(),
-      &server));
+      pool, &sopts, iree_allocator_system(), &server));
   auto lopts = loom_serve_http_listener_options_default();
   lopts.address = IREE_SV("127.0.0.1:0");
   loom_serve_http_listener_t* listener = nullptr;
   IREE_ASSERT_OK(loom_serve_http_listener_allocate(
       server, &lopts, iree_allocator_system(), &listener));
-  const uint16_t port = loom_serve_http_listener_address(listener).port;
+  const iree_async_address_t* laddr =
+      loom_serve_http_listener_address(listener);
+  const uint16_t port =
+      ntohs(reinterpret_cast<const sockaddr_in*>(laddr->storage)->sin_port);
 
   loom_serve_realtime_service_options_t ropts =
       loom_serve_realtime_service_options_default();
@@ -1032,8 +1035,7 @@ TEST(RealtimeServiceTest, PingFloodIsCappedPerTurnAndPreservesPongs) {
   IREE_ASSERT_OK(loom_serve_realtime_service_allocate(
       &ropts, iree_allocator_system(), &rt));
   auto iface = loom_serve_realtime_service_interface(rt);
-  iface.runtime.vtable->set_observer(iface.runtime.self,
-                                     {.wake = NoopWake, .user_data = nullptr});
+  iface.runtime.vtable->set_observer(iface.runtime.self, {nullptr, nullptr});
 
   int fd = ConnectLoopback(port);
   ASSERT_GE(fd, 0);
@@ -1085,6 +1087,71 @@ TEST(RealtimeServiceTest, PingFloodIsCappedPerTurnAndPreservesPongs) {
     usleep(1000);
   }
   loom_serve_realtime_service_free(rt);
+  IREE_EXPECT_OK(loom_serve_http_listener_free(listener));
+  loom_serve_http_server_free(server);
+  iree_async_proactor_pool_release(pool);
+}
+
+TEST(RealtimeServiceTest, ServiceFreeDisarmsPendingStopTimerCleanly) {
+  iree_async_proactor_pool_t* pool = nullptr;
+  IREE_ASSERT_OK(iree_async_proactor_pool_create(
+      1, nullptr, iree_async_proactor_pool_options_default(),
+      iree_allocator_system(), &pool));
+  iree_async_proactor_t* proactor = nullptr;
+  IREE_ASSERT_OK(iree_async_proactor_pool_get(pool, 0, &proactor));
+  auto sopts = loom_serve_http_server_options_default();
+  loom_serve_http_server_t* server = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_server_allocate(
+      pool, &sopts, iree_allocator_system(), &server));
+  auto lopts = loom_serve_http_listener_options_default();
+  lopts.address = IREE_SV("127.0.0.1:0");
+  loom_serve_http_listener_t* listener = nullptr;
+  IREE_ASSERT_OK(loom_serve_http_listener_allocate(
+      server, &lopts, iree_allocator_system(), &listener));
+  const iree_async_address_t* laddr =
+      loom_serve_http_listener_address(listener);
+  const uint16_t port =
+      ntohs(reinterpret_cast<const sockaddr_in*>(laddr->storage)->sin_port);
+
+  loom_serve_realtime_service_options_t ropts =
+      loom_serve_realtime_service_options_default();
+  ropts.name = IREE_SV("timer-free-test");
+  ropts.max_sessions = 1;
+  ropts.proactor = proactor;
+  loom_serve_realtime_service_t* rt = nullptr;
+  IREE_ASSERT_OK(loom_serve_realtime_service_allocate(
+      &ropts, iree_allocator_system(), &rt));
+  auto iface = loom_serve_realtime_service_interface(rt);
+  int fd = ConnectLoopback(port);
+  ASSERT_GE(fd, 0);
+  const std::string req =
+      "GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+      "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+  SendAll(fd, req.data(), req.size());
+  loom_serve_http_claim_t* claim = nullptr;
+  for (int i = 0; i < 200 && !claim; ++i) {
+    claim = loom_serve_http_server_take_request(server);
+    if (!claim) {
+      usleep(1000);
+    }
+  }
+  ASSERT_NE(claim, nullptr);
+  iface.http.accept(iface.http.self, claim, 0);
+  std::string resp;
+  while (resp.find("\r\n\r\n") == std::string::npos) {
+    char buf[256];
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    ASSERT_GT(n, 0);
+    resp.append(buf, static_cast<size_t>(n));
+  }
+  bool progress = false;
+  IREE_ASSERT_OK(iface.runtime.vtable->advance(
+      iface.runtime.self, LOOM_RUNTIME_SERVICE_FLAG_STOPPING, &progress));
+  EXPECT_TRUE(iface.runtime.vtable->is_pending(iface.runtime.self));
+  // Direct free while stop_timer is armed must disarm cleanly without assert.
+  loom_serve_realtime_service_free(rt);
+  close(fd);
   IREE_EXPECT_OK(loom_serve_http_listener_free(listener));
   loom_serve_http_server_free(server);
   iree_async_proactor_pool_release(pool);

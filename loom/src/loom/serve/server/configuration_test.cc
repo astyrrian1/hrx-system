@@ -1131,4 +1131,31 @@ TEST(ModelConfigurationTest, RealtimeModelCardLoadsPresetOptions) {
   std::remove(path.c_str());
 }
 
+TEST(ConfigurationTest, ParsesOptionalTextTapLayer) {
+  static constexpr const char kConfig[] = R"json({
+    "name": "tap-text",
+    "definition": {
+      "kind": "text",
+      "prepare": "prep.loom",
+      "control": "ctrl.loom",
+      "weights": "weights.loom",
+      "tokenizer": "tok.json",
+      "tap_layer": 24
+    }
+  })json";
+  std::string path = std::string(::testing::TempDir()) + "/tap_layer_test.json";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(kConfig, sizeof(kConfig) - 1);
+  }
+  loom_serve_model_configuration_t model;
+  IREE_ASSERT_OK(loom_serve_model_configuration_load(
+      iree_make_cstring_view(path.c_str()), IREE_SV("tap-text"),
+      iree_allocator_system(), &model));
+  EXPECT_EQ(model.kind, LOOM_SERVICE_KIND_TEXT);
+  EXPECT_EQ(model.text.tap_layer, 24u);
+  loom_serve_model_configuration_deinitialize(&model);
+  std::remove(path.c_str());
+}
+
 }  // namespace
