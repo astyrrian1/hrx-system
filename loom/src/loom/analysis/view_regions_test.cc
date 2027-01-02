@@ -16,9 +16,11 @@
 #include "loom/ir/context.h"
 #include "loom/ir/module.h"
 #include "loom/ops/buffer/ops.h"
+#include "loom/ops/cfg/ops.h"
 #include "loom/ops/channel/ops.h"
 #include "loom/ops/command/ops.h"
 #include "loom/ops/encoding/ops.h"
+#include "loom/ops/func/ops.h"
 #include "loom/ops/global/ops.h"
 #include "loom/ops/index/ops.h"
 #include "loom/ops/kernel/ops.h"
@@ -42,9 +44,11 @@ class ViewRegionsTest : public ::testing::Test {
     loom_context_initialize(iree_allocator_system(), &context_);
     IREE_ASSERT_OK(loom_type_registry_register_common_types(&context_));
     RegisterDialect(LOOM_DIALECT_BUFFER, loom_buffer_dialect_vtables);
+    RegisterDialect(LOOM_DIALECT_CFG, loom_cfg_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_CHANNEL, loom_channel_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_COMMAND, loom_command_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_ENCODING, loom_encoding_dialect_vtables);
+    RegisterDialect(LOOM_DIALECT_FUNC, loom_func_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_GLOBAL, loom_global_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_INDEX, loom_index_dialect_vtables);
     RegisterDialect(LOOM_DIALECT_KERNEL, loom_kernel_dialect_vtables);
@@ -2225,6 +2229,623 @@ TEST_F(ViewRegionsTest, SeededLayoutFactsForEncodingArgDriveFootprint) {
   ASSERT_NE(region, nullptr);
   EXPECT_TRUE(loom_symbolic_expr_is_constant(&region->byte_length));
   EXPECT_EQ(region->byte_length.constant, 112);
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopIgnoresExitBlockWrites) {
+  const loom_value_id_t input = BuildView(DefineBufferArg());
+  const loom_value_id_t output = BuildView(DefineBufferArg());
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  // Header branches to body first so reverse postorder visits exit before body.
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  loom_op_t* loop_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  BuildVectorStore(loom_vector_load_result(loop_load), output);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, loop_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRespectsAliasingInLoopStore) {
+  const loom_value_id_t input = BuildView(DefineBufferArg());
+  const loom_value_id_t output = BuildView(DefineBufferArg());
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* header_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  loom_op_t* body_load = BuildVectorLoad(input);
+  // Store follows the load in program order, but precedes it on the next
+  // iteration via the backedge.
+  BuildVectorStore(loom_vector_load_result(body_load), output);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(
+      loom_view_region_table_reads_entry_contents(&table, header_load));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, body_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopIgnoresDisjointSpaceWrites) {
+  const loom_value_id_t input = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t workgroup = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  loom_op_t* loop_load = BuildVectorLoad(input);
+  BuildVectorStore(loom_vector_load_result(loop_load), workgroup);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, loop_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRespectsAcquireFence) {
+  const loom_value_id_t input = BuildView(DefineBufferArg());
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* header_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  IREE_ASSERT_OK(loom_buffer_fence_build(&builder_, LOOM_ATOMIC_SCOPE_SYSTEM,
+                                         LOOM_ATOMIC_ORDERING_ACQUIRE,
+                                         LOOM_LOCATION_UNKNOWN, &op));
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(
+      loom_view_region_table_reads_entry_contents(&table, header_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopExitLoadAfterStoreIsNotEntryRead) {
+  const loom_value_id_t input = BuildView(DefineBufferArg());
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* header_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  BuildVectorStore(loom_vector_load_result(header_load), input);
+  loom_op_t* exit_load_after_store = BuildVectorLoad(input);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, header_load));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(
+      &table, exit_load_after_store));
+}
+
+TEST_F(ViewRegionsTest, IrreducibleMultiEntrySccPropagatesInternalWrites) {
+  const loom_value_id_t shared = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t disjoint = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t entry_cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+  const loom_value_id_t loop_cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* left = nullptr;
+  loom_block_t* right = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &left));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &right));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, entry_cond, left, right,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, left, &builder_);
+  loom_op_t* left_shared_load = BuildVectorLoad(shared);
+  loom_op_t* left_disjoint_load = BuildVectorLoad(disjoint);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, loop_cond, right, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, right, &builder_);
+  BuildVectorStore(loom_vector_load_result(left_shared_load), shared);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, loop_cond, left, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(
+      loom_view_region_table_reads_entry_contents(&table, left_shared_load));
+  EXPECT_TRUE(
+      loom_view_region_table_reads_entry_contents(&table, left_disjoint_load));
+}
+
+TEST_F(ViewRegionsTest, NestedCfgLoopsPropagateInnerWritesToOuterAndExit) {
+  const loom_value_id_t global_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t wg_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t outer_cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+  const loom_value_id_t inner_cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* outer_hdr = nullptr;
+  loom_block_t* inner_hdr = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &outer_hdr));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &inner_hdr));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, outer_hdr, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, outer_hdr, &builder_);
+  loom_op_t* outer_global = BuildVectorLoad(global_buf);
+  loom_op_t* outer_wg = BuildVectorLoad(wg_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, outer_cond, inner_hdr, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, inner_hdr, &builder_);
+  BuildVectorStore(loom_vector_load_result(outer_wg), wg_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, inner_cond, inner_hdr,
+                                        outer_hdr, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  loom_op_t* exit_global = BuildVectorLoad(global_buf);
+  loom_op_t* exit_wg = BuildVectorLoad(wg_buf);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(
+      loom_view_region_table_reads_entry_contents(&table, outer_global));
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, exit_global));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, outer_wg));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, exit_wg));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRespectsKernelBarrier) {
+  const loom_value_id_t global_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t wg_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* global_load = BuildVectorLoad(global_buf);
+  loom_op_t* wg_load = BuildVectorLoad(wg_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  IREE_ASSERT_OK(loom_kernel_barrier_build(
+      &builder_, LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP,
+      LOOM_ATOMIC_SCOPE_WORKGROUP, LOOM_ATOMIC_ORDERING_ACQUIRE,
+      LOOM_LOCATION_UNKNOWN, &op));
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, global_load));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, wg_load));
+}
+
+TEST_F(ViewRegionsTest, SiblingCfgBranchDoesNotLeakWrites) {
+  const loom_value_id_t input = BuildView(DefineBufferArg());
+  const loom_value_id_t output = BuildView(DefineBufferArg());
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* then_block = nullptr;
+  loom_block_t* else_block = nullptr;
+  loom_block_t* merge_block = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &then_block));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &else_block));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &merge_block));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, then_block, else_block,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, then_block, &builder_);
+  loom_op_t* then_load = BuildVectorLoad(input);
+  BuildVectorStore(loom_vector_load_result(then_load), output);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, merge_block, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, else_block, &builder_);
+  loom_op_t* else_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, merge_block, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, merge_block, &builder_);
+  loom_op_t* merge_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, then_load));
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, else_load));
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, merge_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRespectsGlobalKernelBarrier) {
+  const loom_value_id_t global_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t wg_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* global_load = BuildVectorLoad(global_buf);
+  loom_op_t* wg_load = BuildVectorLoad(wg_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  IREE_ASSERT_OK(loom_kernel_barrier_build(
+      &builder_, LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL,
+      LOOM_ATOMIC_SCOPE_DEVICE, LOOM_ATOMIC_ORDERING_ACQUIRE,
+      LOOM_LOCATION_UNKNOWN, &op));
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(
+      loom_view_region_table_reads_entry_contents(&table, global_load));
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, wg_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRespectsAcqRelAtomic) {
+  const loom_value_id_t global_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t atomic_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t val = DefineScalarArg(LOOM_SCALAR_TYPE_I32);
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* global_load = BuildVectorLoad(global_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  const int64_t indices[] = {0};
+  IREE_ASSERT_OK(loom_view_atomic_rmw_build(
+      &builder_, 0, LOOM_ATOMIC_KIND_ADDI, /*instance_flags=*/0, val,
+      atomic_buf, nullptr, 0, indices, 1, LOOM_ATOMIC_ORDERING_ACQ_REL,
+      LOOM_ATOMIC_SCOPE_DEVICE, 0, 0, loom_type_scalar(LOOM_SCALAR_TYPE_I32),
+      LOOM_LOCATION_UNKNOWN, &op));
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(
+      loom_view_region_table_reads_entry_contents(&table, global_load));
+}
+
+TEST_F(ViewRegionsTest, WriteSummaryMapRehashesBeyondEightRegions) {
+  const loom_value_id_t input = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* loop_load = BuildVectorLoad(input);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  // Build 12 sequential scf.while loops (24 child regions > 8 triggers rehash)
+  // with a store to |input| only inside the final loop.
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  for (int i = 0; i < 12; ++i) {
+    loom_op_t* loop = nullptr;
+    IREE_ASSERT_OK(loom_scf_while_build(&builder_, nullptr, 0, nullptr, nullptr,
+                                        0, nullptr, 0, LOOM_LOCATION_UNKNOWN,
+                                        &loop));
+    loom_builder_ip_t saved = loom_builder_enter_region(
+        &builder_, loop, loom_scf_while_before(loop));
+    IREE_ASSERT_OK(loom_scf_condition_build(&builder_, cond, nullptr, 0,
+                                            LOOM_LOCATION_UNKNOWN, &op));
+    loom_builder_restore(&builder_, saved);
+    saved = loom_builder_enter_region(&builder_, loop,
+                                      loom_scf_while_after(loop));
+    if (i == 11) {
+      loom_op_t* inner = BuildVectorLoad(input);
+      BuildVectorStore(loom_vector_load_result(inner), input);
+    }
+    IREE_ASSERT_OK(
+        loom_scf_yield_build(&builder_, nullptr, 0, LOOM_LOCATION_UNKNOWN, &op));
+    loom_builder_restore(&builder_, saved);
+  }
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(loom_view_region_table_reads_entry_contents(&table, loop_load));
+}
+
+TEST_F(ViewRegionsTest, CyclicCfgLoopRefinesCallLikeWriteSpaces) {
+  const loom_value_id_t global_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL));
+  const loom_value_id_t wg_buf = BuildView(BuildNoAliasBuffer(
+      DefineBufferArg(), LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+  const loom_value_id_t cond = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+
+  // Build a module-local callee that only touches workgroup memory.
+  loom_builder_t mod_builder;
+  loom_builder_initialize(module_, &module_->arena, loom_module_block(module_),
+                          &mod_builder);
+  loom_string_id_t callee_name = LOOM_STRING_ID_INVALID;
+  IREE_ASSERT_OK(
+      loom_module_intern_string(module_, IREE_SV("wg_helper"), &callee_name));
+  loom_symbol_id_t callee_sym_id = LOOM_SYMBOL_ID_INVALID;
+  IREE_ASSERT_OK(
+      loom_module_add_symbol(module_, callee_name, &callee_sym_id));
+  const loom_symbol_ref_t callee_sym = {0, callee_sym_id};
+  loom_op_t* callee_op = nullptr;
+  IREE_ASSERT_OK(loom_func_def_build(
+      &mod_builder, /*build_flags=*/0, /*visibility=*/0, /*linkage=*/0,
+      /*retain=*/0, /*cc=*/0, /*effect_contract=*/0, /*temperature=*/0,
+      /*inline_policy=*/0, loom_symbol_ref_null(), loom_attr_absent(),
+      /*abi=*/0, loom_named_attr_slice_empty(), LOOM_STRING_ID_INVALID,
+      loom_named_attr_slice_empty(), callee_sym, nullptr, 0,
+      iree_const_byte_span_empty(), nullptr, 0, nullptr, 0,
+      loom_parameterized_attr_array_empty(), nullptr, 0, LOOM_LOCATION_UNKNOWN,
+      &callee_op));
+  module_->symbols.entries[callee_sym_id].defining_op = callee_op;
+  loom_func_like_t callee = loom_func_like_cast(module_, callee_op);
+  ASSERT_TRUE(loom_func_like_isa(callee));
+  {
+    loom_builder_t cb;
+    loom_builder_initialize(
+        module_, &module_->arena,
+        loom_region_entry_block(loom_func_like_body(callee)), &cb);
+    cb.ip.parent_op = callee.op;
+    // Pure module-local callee: refines UNKNOWN_EFFECTS to empty write spaces.
+    (void)cb;
+    loom_op_t* ret_op = nullptr;
+    IREE_ASSERT_OK(
+        loom_func_return_build(&cb, nullptr, 0, LOOM_LOCATION_UNKNOWN, &ret_op));
+  }
+
+  loom_region_t* region = loom_func_like_body(function_);
+  loom_block_t* header = nullptr;
+  loom_block_t* body = nullptr;
+  loom_block_t* exit = nullptr;
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &header));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &body));
+  IREE_ASSERT_OK(loom_region_append_block(module_, region, &exit));
+
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, header, &builder_);
+  loom_op_t* global_load = BuildVectorLoad(global_buf);
+  loom_op_t* wg_load = BuildVectorLoad(wg_buf);
+  IREE_ASSERT_OK(loom_cfg_cond_br_build(&builder_, cond, body, exit,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, body, &builder_);
+  IREE_ASSERT_OK(loom_func_call_build(
+      &builder_, /*build_flags=*/0, /*effect_contract=*/0, /*temperature=*/0,
+      /*inline_policy=*/0, loom_func_like_callee(callee), nullptr, 0, nullptr,
+      0, nullptr, 0, LOOM_LOCATION_UNKNOWN, &op));
+  IREE_ASSERT_OK(loom_cfg_br_build(&builder_, header, nullptr, 0,
+                                   LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_builder_initialize(module_, &module_->arena, exit, &builder_);
+  IREE_ASSERT_OK(
+      loom_kernel_return_build(&builder_, LOOM_LOCATION_UNKNOWN, &op));
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_TRUE(
+      loom_view_region_table_reads_entry_contents(&table, global_load));
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, wg_load));
 }
 
 }  // namespace
