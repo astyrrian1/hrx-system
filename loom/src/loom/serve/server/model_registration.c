@@ -12,9 +12,12 @@
 #include "loom/serve/service/image/http.h"
 #include "loom/serve/service/image/model.h"
 #include "loom/serve/service/image/service.h"
+#include "loom/serve/service/realtime/runtime.h"
+#include "loom/serve/service/realtime/service.h"
 #include "loom/serve/service/recognition/http.h"
 #include "loom/serve/service/recognition/model.h"
 #include "loom/serve/service/recognition/service.h"
+#include "loomc/iree.h"
 #include "loom/serve/service/speech/model.h"
 #include "loom/serve/service/speech/service.h"
 #include "loom/serve/service/speech/voice_load.h"
@@ -1063,6 +1066,232 @@ static iree_status_t loom_serve_text_registration_create(
   return status;
 }
 
+typedef struct loom_serve_realtime_registration_t {
+  // Single preparation task submitted to the host preparation sink.
+  // First member so task callbacks recover the registration directly.
+  loomc_task_t load_task;
+  // Allocator owning this registration and its service/runtime handles.
+  iree_allocator_t host_allocator;
+  // Borrowed device and pool, alive through retirement.
+  loom_runtime_device_t* device;
+  loom_runtime_pool_t* pool;
+  // Immutable deployment declaration retained by the registry slot.
+  const loom_serve_model_configuration_t* configuration;
+  // Nonblocking owner wake callback; never destroys from the calling thread.
+  loom_runtime_wake_callback_t observer;
+  // Value-safe resolved config populated at registration creation.
+  loom_serve_realtime_resolved_config_t config;
+  // True after the preparation task has been submitted once.
+  bool load_submitted;
+  // Synchronizes worker completion publication with owner advance/retire.
+  struct {
+    iree_slim_mutex_t mutex;
+    // True while the preparation sink owns |load_task|.
+    bool pending;
+    // Worker-produced runtime handle, transferred to owner once !pending.
+    loom_serve_realtime_runtime_t* runtime;
+    // Worker outcome, transferred to owner once !pending.
+    iree_status_t status;
+  } load;
+  // Owner-held compiled runtime, alive through service destruction.
+  loom_serve_realtime_runtime_t* runtime;
+  // Owner-held realtime WebSocket service.
+  loom_serve_realtime_service_t* service;
+} loom_serve_realtime_registration_t;
+
+static void loom_serve_realtime_load_execute(loomc_task_t* task,
+                                             loomc_host_size_t worker_ordinal) {
+  (void)worker_ordinal;
+  loom_serve_realtime_registration_t* reg = (void*)task;
+  loom_serve_realtime_runtime_paths_t paths;
+  loom_serve_realtime_runtime_spec_t spec;
+  loom_serve_realtime_resolved_config_views(&reg->config, &paths, &spec);
+  loom_serve_realtime_runtime_t* runtime = NULL;
+  iree_status_t status = loom_serve_realtime_runtime_allocate(
+      reg->device, reg->pool, &paths, &spec, reg->host_allocator, &runtime);
+  reg->load.runtime = runtime;
+  reg->load.status = status;
+}
+
+static void loom_serve_realtime_load_release(loomc_task_t* task) {
+  loom_serve_realtime_registration_t* reg = (void*)task;
+  iree_slim_mutex_lock(&reg->load.mutex);
+  loom_runtime_wake_callback_t observer = reg->observer;
+  reg->load.pending = false;
+  iree_slim_mutex_unlock(&reg->load.mutex);
+  if (observer.wake) {
+    observer.wake(observer.user_data);
+  }
+}
+
+static const loomc_task_vtable_t loom_serve_realtime_load_vtable = {
+    .execute = loom_serve_realtime_load_execute,
+    .destroy = loom_serve_realtime_load_release,
+};
+
+static bool loom_serve_realtime_load_is_pending(
+    loom_serve_realtime_registration_t* reg) {
+  iree_slim_mutex_lock(&reg->load.mutex);
+  bool pending = reg->load.pending;
+  iree_slim_mutex_unlock(&reg->load.mutex);
+  return pending;
+}
+
+static iree_status_t loom_serve_realtime_registration_prepare(
+    void* self, loom_serve_registration_prepare_flags_t flags,
+    bool* out_complete, loom_serve_service_t* out_service,
+    loom_runtime_compilation_report_t* out_report) {
+  loom_serve_realtime_registration_t* reg = self;
+  const bool cancel =
+      iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_CANCEL);
+  if (!reg->config.loopback) {
+    if (!reg->load_submitted) {
+      if (cancel) {
+        *out_complete = true;
+        return iree_status_from_code(IREE_STATUS_CANCELLED);
+      }
+      reg->load_task = (loomc_task_t){
+          .vtable = &loom_serve_realtime_load_vtable,
+      };
+      iree_slim_mutex_lock(&reg->load.mutex);
+      reg->load.pending = true;
+      iree_slim_mutex_unlock(&reg->load.mutex);
+      reg->load_submitted = true;
+      iree_status_t submit_status = iree_status_from_loomc(
+          loomc_task_sink_submit(
+              loom_runtime_host_preparation_sink(
+                  loom_runtime_device_host(reg->device)),
+              &reg->load_task));
+      if (!iree_status_is_ok(submit_status)) {
+        iree_slim_mutex_lock(&reg->load.mutex);
+        reg->load.pending = false;
+        iree_slim_mutex_unlock(&reg->load.mutex);
+        *out_complete = true;
+        return submit_status;
+      }
+      *out_complete = false;
+      return iree_ok_status();
+    }
+    if (loom_serve_realtime_load_is_pending(reg)) {
+      *out_complete = false;
+      return iree_ok_status();
+    }
+    if (!reg->runtime && reg->load.runtime) {
+      reg->runtime = reg->load.runtime;
+      reg->load.runtime = NULL;
+    }
+    iree_status_t load_status = reg->load.status;
+    reg->load.status = iree_ok_status();
+    if (cancel) {
+      iree_status_ignore(load_status);
+      loom_serve_realtime_runtime_free(reg->runtime);
+      reg->runtime = NULL;
+      *out_complete = true;
+      return iree_status_from_code(IREE_STATUS_CANCELLED);
+    }
+    if (!iree_status_is_ok(load_status)) {
+      *out_complete = true;
+      return load_status;
+    }
+    if (!reg->runtime) {
+      *out_complete = true;
+      return iree_status_from_code(IREE_STATUS_CANCELLED);
+    }
+    if (out_report) {
+      *out_report = *loom_serve_realtime_runtime_report(reg->runtime);
+    }
+  } else if (cancel) {
+    *out_complete = true;
+    return iree_status_from_code(IREE_STATUS_CANCELLED);
+  }
+  if (!reg->service) {
+    loom_serve_realtime_service_options_t service_options =
+        loom_serve_realtime_service_options_default();
+    service_options.name = reg->configuration->name;
+    service_options.sample_rate = reg->config.sample_rate;
+    service_options.frame_samples = reg->config.frame_samples;
+    service_options.max_sessions = reg->config.max_sessions;
+    service_options.pad_token_id = reg->config.pad_token_id;
+    service_options.eop_token_id = reg->config.eop_token_id;
+    service_options.tokenizer =
+        reg->runtime ? loom_serve_realtime_runtime_tokenizer(reg->runtime)
+                     : NULL;
+    service_options.backend =
+        reg->runtime ? loom_serve_realtime_runtime_backend(reg->runtime)
+                     : (loom_serve_realtime_backend_t){0};
+    iree_status_t status = loom_serve_realtime_service_allocate(
+        &service_options, reg->host_allocator, &reg->service);
+    if (!iree_status_is_ok(status)) {
+      *out_complete = true;
+      return status;
+    }
+  }
+  *out_service = loom_serve_realtime_service_interface(reg->service);
+  *out_complete = true;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_realtime_registration_retire(
+    void* self, bool* out_complete) {
+  loom_serve_realtime_registration_t* reg = self;
+  if (loom_serve_realtime_load_is_pending(reg)) {
+    *out_complete = false;
+    return iree_ok_status();
+  }
+  loom_serve_realtime_service_free(reg->service);
+  reg->service = NULL;
+  if (reg->load.runtime) {
+    loom_serve_realtime_runtime_free(reg->load.runtime);
+    reg->load.runtime = NULL;
+  }
+  loom_serve_realtime_runtime_free(reg->runtime);
+  reg->runtime = NULL;
+  iree_status_ignore(reg->load.status);
+  reg->load.status = iree_ok_status();
+  *out_complete = true;
+  return iree_ok_status();
+}
+
+static void loom_serve_realtime_registration_destroy(void* self) {
+  loom_serve_realtime_registration_t* reg = self;
+  iree_slim_mutex_deinitialize(&reg->load.mutex);
+  iree_allocator_free(reg->host_allocator, reg);
+}
+
+static iree_status_t loom_serve_realtime_registration_create(
+    void* self, const loom_serve_model_configuration_t* configuration,
+    loom_runtime_wake_callback_t observer,
+    loom_runtime_telemetry_stream_t* stream, iree_allocator_t host_allocator,
+    loom_serve_registration_t* out_registration) {
+  (void)stream;
+  const loom_serve_model_registration_options_t* options = self;
+  loom_serve_realtime_registration_t* reg = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, sizeof(*reg), (void**)&reg));
+  memset(reg, 0, sizeof(*reg));
+  reg->host_allocator = host_allocator;
+  reg->device = loom_runtime_device_group_at(options->device_group,
+                                             configuration->device_index);
+  reg->pool = loom_runtime_device_group_pool_at(options->device_group,
+                                                configuration->pool_index);
+  reg->configuration = configuration;
+  reg->observer = observer;
+  iree_slim_mutex_initialize(&reg->load.mutex);
+  iree_status_t status = loom_serve_realtime_runtime_resolve_config(
+      &configuration->sources, configuration->options, &reg->config);
+  if (!iree_status_is_ok(status)) {
+    iree_slim_mutex_deinitialize(&reg->load.mutex);
+    iree_allocator_free(host_allocator, reg);
+    return status;
+  }
+  *out_registration = (loom_serve_registration_t){
+      .self = reg,
+      .prepare = loom_serve_realtime_registration_prepare,
+      .retire = loom_serve_realtime_registration_retire,
+      .destroy = loom_serve_realtime_registration_destroy};
+  return iree_ok_status();
+}
+
 static iree_status_t loom_serve_model_registration_create(
     void* self, const loom_serve_model_configuration_t* configuration,
     loom_runtime_wake_callback_t observer,
@@ -1081,6 +1310,7 @@ static iree_status_t loom_serve_model_registration_create(
       [LOOM_SERVICE_KIND_RECOGNITION] =
           loom_serve_recognition_registration_create,
       [LOOM_SERVICE_KIND_ACTIVITY] = loom_serve_recognition_registration_create,
+      [LOOM_SERVICE_KIND_REALTIME] = loom_serve_realtime_registration_create,
   };
   return create[configuration->kind](self, configuration, observer, stream,
                                      host_allocator, out_registration);
@@ -1110,6 +1340,7 @@ loom_serve_registration_factory_t loom_serve_model_registration_factory(
           (1u << LOOM_SERVICE_KIND_SPEECH) |
           (1u << LOOM_SERVICE_KIND_RECOGNITION) |
           (1u << LOOM_SERVICE_KIND_ACTIVITY) |
+          (1u << LOOM_SERVICE_KIND_REALTIME) |
           (1u << LOOM_SERVICE_KIND_SEQUENCE) | (1u << LOOM_SERVICE_KIND_TEXT),
       .device_names = loom_runtime_device_group_names(options->device_group),
       .pool_count = loom_runtime_device_group_pool_count(options->device_group),

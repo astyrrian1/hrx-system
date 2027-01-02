@@ -1233,6 +1233,80 @@ static iree_status_t loom_serve_router_forbidden(
 
 // Consumes or transfers the claim. Returned failures belong to this request.
 // Operations on shared backing latch terminal failures in the driver.
+static int loom_serve_router_hex_value(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+// Extracts and percent-decodes a single query parameter from an origin-form
+// target into |scratch|. Returns INVALID_ARGUMENT on duplicate keys, empty
+// values, malformed percent-encoding, control bytes, or overflow.
+static iree_status_t loom_serve_router_lookup_query_param(
+    iree_string_view_t target, iree_string_view_t key, char* scratch,
+    iree_host_size_t scratch_capacity, bool* out_found,
+    iree_string_view_t* out_value) {
+  *out_found = false;
+  *out_value = iree_string_view_empty();
+  iree_host_size_t qpos = iree_string_view_find_char(target, '?', 0);
+  if (qpos == IREE_STRING_VIEW_NPOS) return iree_ok_status();
+  iree_string_view_t query =
+      iree_string_view_substr(target, qpos + 1, target.size);
+  iree_string_view_t raw = iree_string_view_empty();
+  bool found = false;
+  while (query.size > 0) {
+    iree_string_view_t pair = iree_string_view_empty();
+    iree_string_view_split(query, '&', &pair, &query);
+    iree_string_view_t k = iree_string_view_empty();
+    iree_string_view_t v = iree_string_view_empty();
+    if (iree_string_view_split(pair, '=', &k, &v) != IREE_STRING_VIEW_NPOS &&
+        iree_string_view_equal(k, key)) {
+      if (found) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "duplicate query parameter");
+      }
+      if (v.size == 0) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "empty query parameter");
+      }
+      found = true;
+      raw = v;
+    }
+  }
+  if (!found) return iree_ok_status();
+  iree_host_size_t out_len = 0;
+  for (iree_host_size_t i = 0; i < raw.size; ++i) {
+    unsigned char ch = (unsigned char)raw.data[i];
+    if (ch == '%') {
+      if (i + 2 >= raw.size) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "truncated percent-encoding in query");
+      }
+      int hi = loom_serve_router_hex_value(raw.data[i + 1]);
+      int lo = loom_serve_router_hex_value(raw.data[i + 2]);
+      if (hi < 0 || lo < 0) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "invalid percent-encoding in query");
+      }
+      ch = (unsigned char)((hi << 4) | lo);
+      i += 2;
+    }
+    if (ch < 0x20u || ch == 0x7Fu) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "control character in model query parameter");
+    }
+    if (out_len >= scratch_capacity) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "model query parameter exceeds maximum length");
+    }
+    scratch[out_len++] = (char)ch;
+  }
+  *out_found = true;
+  *out_value = iree_make_string_view(scratch, out_len);
+  return iree_ok_status();
+}
+
 static iree_status_t loom_serve_router_route(loom_serve_router_t* router,
                                              loom_serve_http_claim_t* claim) {
   iree_string_builder_t* output = &router->output;
@@ -1456,7 +1530,10 @@ static iree_status_t loom_serve_router_route(loom_serve_router_t* router,
   const bool model_control =
       component_control || trim || drain || undrain || unregister;
   const bool post = iree_string_view_equal(request->method, IREE_SV("POST"));
-  if ((!checkpoint && !post) ||
+  const bool realtime_upgrade =
+      get && iree_string_view_equal(path, IREE_SV("/v1/realtime")) &&
+      loom_serve_http_request_may_upgrade(request);
+  if ((!checkpoint && !post && !realtime_upgrade) ||
       (checkpoint && !post &&
        !iree_string_view_equal(request->method, IREE_SV("DELETE")))) {
     return loom_serve_http_response_reject(
@@ -1499,13 +1576,29 @@ static iree_status_t loom_serve_router_route(loom_serve_router_t* router,
   bool has_name;
   loom_serve_removal_t removal = LOOM_SERVE_REMOVAL_DRAIN;
   loom_serve_model_component_t component = LOOM_SERVE_MODEL_COMPONENT_PRIMARY;
-  if (checkpoint) {
+  char query_model_scratch[256];
+  if (checkpoint || realtime_upgrade) {
     has_name = loom_serve_http_request_lookup_header(
         request, IREE_SV("X-Loom-Model"), &name);
+    if (!has_name && realtime_upgrade) {
+      iree_status_t qstatus = loom_serve_router_lookup_query_param(
+          request->target, IREE_SV("model"), query_model_scratch,
+          sizeof(query_model_scratch), &has_name, &name);
+      if (!iree_status_is_ok(qstatus)) {
+        iree_status_ignore(qstatus);
+        return loom_serve_http_response_reject(
+            claim, LOOM_SERVE_HTTP_STATUS_BAD_REQUEST,
+            IREE_SV("invalid model query parameter"), output);
+      }
+    }
     if (!has_name && loom_serve_registry_count(router->driver.registry) != 1) {
       return loom_serve_http_response_reject(
           claim, LOOM_SERVE_HTTP_STATUS_BAD_REQUEST,
-          IREE_SV("checkpoint operations require X-Loom-Model"), output);
+          checkpoint
+              ? IREE_SV("checkpoint operations require X-Loom-Model")
+              : IREE_SV("realtime upgrade requires X-Loom-Model or ?model= "
+                        "when multiple models are registered"),
+          output);
     }
   } else {
     iree_string_view_t explanation = iree_string_view_empty();

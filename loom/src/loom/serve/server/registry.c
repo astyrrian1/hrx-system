@@ -844,8 +844,12 @@ loom_runtime_service_flags_t loom_serve_registry_service_flags(
 
 static void loom_serve_registry_release_service(
     loom_serve_registered_model_t* model) {
-  model->counters = *model->service.telemetry.counters;
-  model->latency = *model->service.telemetry.latency;
+  if (model->service.telemetry.counters) {
+    model->counters = *model->service.telemetry.counters;
+  }
+  if (model->service.telemetry.latency) {
+    model->latency = *model->service.telemetry.latency;
+  }
   model->service = (loom_serve_service_t){
       .name = model->service.name,
       .kind = model->service.kind,

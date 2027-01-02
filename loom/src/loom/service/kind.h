@@ -24,6 +24,7 @@ typedef enum loom_service_kind_e {
   LOOM_SERVICE_KIND_RECOGNITION = 6,
   LOOM_SERVICE_KIND_ACTIVITY = 7,
   LOOM_SERVICE_KIND_SEQUENCE = 8,
+  LOOM_SERVICE_KIND_REALTIME = 9,
 } loom_service_kind_t;
 
 // Parses an exact deployment spelling. Failure leaves out_kind unchanged.
